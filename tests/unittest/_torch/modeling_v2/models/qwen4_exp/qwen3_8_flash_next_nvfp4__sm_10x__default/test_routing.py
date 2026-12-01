@@ -10,6 +10,7 @@ not serve fall back under `auto`. The tp1 engine choices are exercised in
 `tests/unittest/_torch/modeling_v2/test_modeling_v2_routing.py`.
 """
 
+import sys
 from dataclasses import replace
 
 import pytest
@@ -85,6 +86,7 @@ def _on_sm103(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
     monkeypatch.delenv("TRTLLM_USE_GDN_REPLAY", raising=False)
     monkeypatch.delenv(ple_host_table.PLE_HOST_TABLE_ENV, raising=False)
+    monkeypatch.delenv(routing.DEP16_ENV, raising=False)
 
 
 def _llm_args(mode="auto", **kwargs) -> TorchLlmArgs:
@@ -233,6 +235,32 @@ def test_other_layouts_across_nodes_decline():
         config = _model_config(**kwargs)
         assert config.mapping.is_multi_node() and routing.layout(config.mapping) is None
         _declined(config, match="dep8 across nodes")
+
+
+def test_dep16_routes_only_with_its_switch(monkeypatch):
+    """`routing.DEP16_ENV` (off by default) adds dep16 across nodes: attention DP over sixteen
+    ranks, the experts by expert. Attention TP and a split by intermediate still decline, and
+    the dep8 transport (`TRTLLM_QWEN4_EXP_DP_MOE_COMM`) is claimed there."""
+    dep16 = dict(_DEP8, world_size=16, tp_size=16, moe_ep_size=16)
+    monkeypatch.setenv(routing.DEP16_ENV, "0")
+    assert routing.layout(Mapping(**dep16)) is None
+    monkeypatch.setenv(routing.DEP16_ENV, "1")
+    assert routing.layout(Mapping(**dep16)) == "dep16"
+    assert routing.layout(Mapping(**_DEP8)) == "dep8"
+    kv = KvCacheConfig(mamba_ssm_cache_dtype="bfloat16")
+    for spec in [None, MTPDecodingConfig(max_draft_len=3)]:
+        _claimed(_model_config(spec, **dep16), kv_cache_config=kv)
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "lamport_step")
+    _claimed(_model_config(**dep16), kv_cache_config=kv)
+    for kwargs in (
+        dict(world_size=16, tp_size=16, gpus_per_node=4),
+        dict(dep16, enable_attention_dp=False),
+        dict(dep16, moe_tp_size=2, moe_ep_size=8),
+    ):
+        assert routing.layout(Mapping(**kwargs)) is None, kwargs
+    monkeypatch.setenv(routing.DEP16_ENV, "maybe")
+    with pytest.raises(ValueError, match=routing.DEP16_ENV):
+        routing.layout(Mapping(**dep16))
 
 
 # --- what the target does not run under attention DP ------------------------------
@@ -506,6 +534,28 @@ def test_the_cutedsl_backend_declines_where_its_fast_path_does_not_run(monkeypat
     _claimed(replace(config, moe_backend_requested="TRTLLM"))
 
 
+def test_the_lamport_round_trip_routes_on_sm103_only(monkeypatch):
+    """`TRTLLM_QWEN4_EXP_DP_MOE_COMM=lamport` at dep4: the post-load build refuses every device
+    but SM103, where routing could no longer fall back, so routing declines first. The NCCL
+    round trip still routes on SM107, and its check asks the device nothing."""
+    config = _model_config(**_LAYOUTS["dep4"])
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "lamport")
+    _claimed(config)
+    asked = []  # the functions that query the device
+
+    def capability(*args, **kwargs):
+        asked.append(sys._getframe(1).f_code.co_name)
+        return archs.SM_107
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    _declined(config, match="certified on SM103 only")
+    assert "check_deployment" in asked
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "nccl")
+    del asked[:]
+    _claimed(config)
+    assert "check_deployment" not in asked, "the NCCL round trip's check asks the device nothing"
+
+
 def test_a_float32_state_cache_declines():
     _declined(
         _model_config(**_LAYOUTS["dep4"]),
@@ -590,9 +640,14 @@ def test_a_misspelled_ple_host_table_mode_fails_at_routing(monkeypatch):
 # --- the family's GPUs and fast paths (`archs.py`) ------------------------------------
 
 
+_SM103_ONLY = ("cute_dsl_moe", "qsa_fp8_verify")
+
+
 def test_the_gpus_the_family_serves_and_each_fast_path_runs_on():
     assert {f"sm_{a}{b}" for a, b in archs.SERVED} == {a.value for a in archs.SERVED_ARCHS}
     assert archs.served_names() == "sm_103, sm_107" and not archs.served((10, 0))
     for name, capabilities in archs.FAST_PATHS.items():
         assert capabilities <= archs.SERVED, name
-        assert archs.fast_path(name, archs.SM_107) is (name != "cute_dsl_moe"), name
+        # On sm_107 every fast path runs but the CuTe DSL MoE (no sm_107 runners) and the
+        # bitmap-union e4m3 verify kernel (measured on GB300 only).
+        assert archs.fast_path(name, archs.SM_107) is (name not in _SM103_ONLY), name
