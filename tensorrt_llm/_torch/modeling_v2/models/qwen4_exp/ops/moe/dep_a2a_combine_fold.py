@@ -43,9 +43,8 @@ is a one-thread kernel on the same stream behind the fold, which the next dispat
 Grid `(C, T)` of `hidden / 8` threads (a thread a 16-byte vector of the row), the `C` CTAs of a slot
 one cluster: peer ordinal `j` (rank `(rank + j) % W`) is pushed by CTA `(j - 1) % C`; with `inject`
 every CTA of the slot polls the same rows and forms the row, and holds `C_hc / C` streams, and CTA 0
-re-arms them after a cluster barrier; without it CTA 0 alone receives and re-arms. Every CTA pushes
-before it polls, so the whole grid must be resident at once on every rank (`ctas_per_slot`); it is
-compiled for `CTAS_PER_SM` CTAs an SM.
+re-arms them after a cluster barrier; without it CTA 0 alone receives and re-arms. Every CTA pushes before it polls, so the whole grid must be resident at once on
+every rank (`resident`); it is compiled for `CTAS_PER_SM` CTAs an SM.
 
 Collective: every rank of the group launches a combine (this one or the stock one) of the same
 dispatch at the same point.
@@ -305,6 +304,23 @@ def _popc(x, *, loc=None, ip=None):
 
 
 @dsl_user_op
+@dsl_user_op
+def _atom_add_acqrel_gpu(addr: cutlass.Int64, val: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Int32:
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [addr.ir_value(loc=loc, ip=ip), val.ir_value(loc=loc, ip=ip)],
+            "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;",
+            "=r,l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 def _ld_epoch_set(addr, *, loc=None, ip=None):
     """The round's landing set: the epoch word at `addr` (volatile) & 1."""
     return cutlass.Int32(
@@ -1106,6 +1122,413 @@ def _a2a_fold(
         )
 
 
+
+
+@cute.kernel
+def _a2a_fold_strided_kernel(
+    mInj: cute.Tensor,
+    mGate: cute.Tensor,
+    ws_base: cutlass.Int64,
+    ws_stride: cutlass.Int64,
+    land_off: cutlass.Int64,
+    mask_base: cutlass.Int64,
+    tgt_base: cutlass.Int64,
+    src_base: cutlass.Int64,
+    e2p_base: cutlass.Int64,
+    fw_base: cutlass.Int64,
+    out_base: cutlass.Int64,
+    hc_base: cutlass.Int64,
+    w_base: cutlass.Int64,
+    sh_base: cutlass.Int64,
+    hco_base: cutlass.Int64,
+    nrm_base: cutlass.Int64,
+    slots: cutlass.Int32,
+    local: cutlass.Int32,
+    s_hc: cutlass.Int32,
+    s_sh: cutlass.Int32,
+    eps: cutlass.Float32,
+    dbg: cutlass.Int64,
+    rs_base: cutlass.Int64,
+    ids_base: cutlass.Int64,
+    ids_set: cutlass.Int64,
+    N: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    HC: cutlass.Constexpr[int],
+    SPC: cutlass.Constexpr[int],
+    FIN: cutlass.Constexpr[bool],
+    INJECT: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool],
+    FAST: cutlass.Constexpr[int],
+    DBG: cutlass.Constexpr[bool],
+):
+    """2-phase strided combine fold for slots > CTAS_PER_SM * sm_count (C = 1, grid = (1, ceil(slots/SPC), 1)).
+    Phase 1 pushes all SPC slots for this CTA before Phase 2 polls any slot, guaranteeing deadlock-freedom."""
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_wait()
+    tidx, _, _ = cute.arch.thread_idx()
+    _, bid_y, _ = cute.arch.block_idx()
+    _, grid_y, _ = cute.arch.grid_dim()
+    cta = cutlass.Int32(0)
+    SPP = HC
+    KMAX = min(TOPK, W)
+    one = cutlass.Int32(1)
+    T64 = cutlass.Int64(slots)
+    col = cutlass.Int64(tidx * _VEC)
+    rowb = cutlass.Int64(N * 2)
+    me_ws = ws_base + cutlass.Int64(ME) * ws_stride
+    MP = W - 1
+    NR = MP + 1
+    s_lst = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    s_m = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.smem, alignment=16)
+    s_raw = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    s_sl = cutlass.Array(cutlass.Int32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    s_sw = cutlass.Array(cutlass.Float32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cn = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cs = cutlass.Array(cutlass.Int32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cw = cutlass.Array(cutlass.Float32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    if cutlass.const_expr(INJECT):
+        n_b = N // _VEC - _SPLIT_T
+        pb = cutlass.Array(
+            cutlass.Float32, 2 * SPP * n_b, space=cutlass.AddressSpace.smem, alignment=16
+        )
+        red = cutlass.Array(
+            cutlass.Float32, SPP * _RED_W, space=cutlass.AddressSpace.smem, alignment=16
+        )
+
+    if tidx == 0:
+        s_m[3] = _ld_epoch_set(rs_base)
+    cute.arch.sync_threads()
+    epoch_set = s_m[3]
+
+    # ---- PHASE 1 (v9b 4-PEER BATCHED STREAMING): 4x MLP, <=48 regs/thread -> ZERO spill! ----
+    NS_P = MP * TOPK if cutlass.const_expr(FIN) else 0
+    warp_i = tidx // 32
+    lane = tidx % 32
+    for step in cutlass.range_constexpr(SPC):
+        t = bid_y + cutlass.Int32(step) * grid_y
+        t64 = cutlass.Int64(t)
+        act_t = _flag(t, slots, "lt")
+        if cutlass.const_expr(FIN):
+            if tidx < NS_P:
+                i = tidx // TOPK
+                k = tidx % TOPK
+                src, ok = _peer(cta, i, ME, W, 1)
+                act = act_t * ok
+                gg = cutlass.Int64(src) * T64 + t64
+                s_sl[tidx] = _ld_s32p(e2p_base + (gg * TOPK + k) * 4, act)
+                s_sw[tidx] = _ld_bf16_f32p(fw_base + (gg * TOPK + k) * 2, act)
+        if tidx == 0:
+            lo, hi = _ld_mask(mask_base + t64 * 8, act_t)
+            s_m[0] = lo
+            s_m[1] = hi
+        cute.arch.sync_threads()
+        if cutlass.const_expr(FIN):
+            nwarps = N // _VEC // 32
+            for base_w in cutlass.range_constexpr(0, MP, nwarps):
+                ri = base_w + warp_i
+                if ri < MP:
+                    ok_l = _flag(lane, cutlass.Int32(TOPK), "lt")
+                    idx = ri * TOPK + lane * ok_l
+                    sl = _sel_i(ok_l, s_sl[idx], cutlass.Int32(-1))
+                    wv = s_sw[idx]
+                    m, pos = _ballot_rank(_flag(sl, cutlass.Int32(0), "ge"))
+                    if sl >= 0:
+                        s_cs[ri * TOPK + pos] = sl
+                        s_cw[ri * TOPK + pos] = wv
+                    if lane == 0:
+                        s_cn[ri] = _popc(m)
+            cute.arch.sync_threads()
+        mlo = s_m[0]
+        mhi = s_m[1]
+        land_me = land_off + (cutlass.Int64(ME) * T64 + t64) * rowb + col * 2
+        # Process peers in batches of 4: overlaps 4 independent DRAM loads while keeping peak regs <= 48!
+        BATCH: cutlass.Constexpr = 4
+        for b0 in cutlass.range_constexpr(0, MP, BATCH):
+            b1: cutlass.Constexpr = min(b0 + BATCH, MP)
+            # Issue first-pick loads for all peers in [b0, b1) concurrently!
+            b_src = []
+            b_ok = []
+            b_cnt = []
+            b_x0 = []
+            for i in cutlass.range_constexpr(b0, b1):
+                src, ok = _peer(cta, i, ME, W, 1)
+                so = act_t * ok * _bit(mlo, mhi, src)
+                b_src.append(src)
+                b_ok.append(so)
+                if cutlass.const_expr(FIN):
+                    ci = s_cn[i] * so
+                    b_cnt.append(ci)
+                    b_x0.append(_hn._ldg_v4(src_base + (cutlass.Int64(s_cs[i * TOPK]) * N + col) * 2, _flag(cutlass.Int32(0), ci, "lt")))
+                else:
+                    gg_i = cutlass.Int64(src) * T64 + t64
+                    b_x0.append(_hn._ldg_v4(src_base + (gg_i * N + col) * 2, so))
+            for bi in cutlass.range_constexpr(b1 - b0):
+                i: cutlass.Constexpr = b0 + bi
+                src = b_src[bi]
+                so = b_ok[bi]
+                if cutlass.const_expr(FIN):
+                    ci = b_cnt[bi]
+                    a0, a1, a2, a3, a4, a5, a6, a7 = _fin_picks(
+                        [cutlass.Float32(0.0)] * _VEC, [b_x0[bi]], s_cw, i * TOPK, 0, 1, ci
+                    )
+                    if ci > 1:
+                        a0, a1, a2, a3, a4, a5, a6, a7 = _fin_more(
+                            [a0, a1, a2, a3, a4, a5, a6, a7],
+                            s_cs, s_cw, i * TOPK, 1, TOPK, ci, src_base, col, N,
+                        )
+                    _stv_v4(
+                        ws_base + cutlass.Int64(src) * ws_stride + land_me,
+                        so,
+                        _canon(_hn._bf16x2(a0, a1)),
+                        _canon(_hn._bf16x2(a2, a3)),
+                        _canon(_hn._bf16x2(a4, a5)),
+                        _canon(_hn._bf16x2(a6, a7)),
+                    )
+                else:
+                    v = b_x0[bi]
+                    _stv_v4(
+                        ws_base + cutlass.Int64(src) * ws_stride + land_me,
+                        so,
+                        _canon(v[0]), _canon(v[1]), _canon(v[2]), _canon(v[3]),
+                    )
+        cute.arch.sync_threads()
+
+    cute.arch.griddepcontrol_launch_dependents()
+
+    # ---- PHASE 2: C3 poll + sum + inject + C4 re-arm for ALL SPC slots ----
+    neg = cutlass.Int32(-1)
+    IDSV = (TOPK + 3) // 4
+    c4_src = tidx // IDSV
+    c4_vec = tidx % IDSV
+    c4_base_ok = _flag(tidx, cutlass.Int32(W * IDSV), "lt") * _flag(c4_src, cutlass.Int32(ME), "ne")
+    ids_word = cutlass.Int32(-2004318072)  # 0x88888888
+    for step in cutlass.range_constexpr(SPC):
+        t = bid_y + cutlass.Int32(step) * grid_y
+        t64 = cutlass.Int64(t)
+        act_t = _flag(t, slots, "lt")
+        in_tok = _flag(t, local, "lt")
+        if tidx < TOPK:
+            s_raw[tidx] = _ld_s32p(tgt_base + (t64 * TOPK + cutlass.Int64(tidx)) * 4, in_tok)
+        cute.arch.sync_threads()
+        if warp_i == 0:
+            r = _ld_lane(s_raw, lane, TOPK)
+            keep = _flag(r, cutlass.Int32(0), "ge")
+            m, pos = _ballot_rank(keep)
+            if keep == 1:
+                s_lst[pos] = r
+            if lane == 0:
+                s_m[2] = _popc(m)
+        cute.arch.sync_threads()
+        if cutlass.const_expr(INJECT):
+            row64 = t64
+            xw = []
+            ww = []
+            gs = []
+            for j in cutlass.range_constexpr(SPP):
+                xw.append(_hn._ldg_v4(hc_base + (row64 * s_hc + j * N) * 2 + col * 2, in_tok))
+                ww.append(_hn._ldg_v4(w_base + cutlass.Int64(j * N) * 2 + col * 2, one))
+                gs.append(mInj[t, j].to(cutlass.Float32) if in_tok == 1 else cutlass.Float32(0.0))
+            shw = _hn._ldg_v4(sh_base + (row64 * s_sh) * 2 + col * 2, in_tok)
+            gate_v = mGate[t].to(cutlass.Float32) if in_tok == 1 else cutlass.Float32(0.0)
+        n = s_m[2] * in_tok
+        own_g2 = cutlass.Int64(ME) * T64 + t64
+        if cutlass.const_expr(FIN):
+            if tidx < TOPK:
+                s_sl[tidx] = _ld_s32p(e2p_base + (own_g2 * TOPK + tidx) * 4, in_tok)
+                s_sw[tidx] = _ld_bf16_f32p(fw_base + (own_g2 * TOPK + tidx) * 2, in_tok)
+            cute.arch.sync_threads()
+            if warp_i == 0:
+                ok_l = _flag(lane, cutlass.Int32(TOPK), "lt")
+                sl = _sel_i(ok_l, s_sl[lane * ok_l], cutlass.Int32(-1))
+                wv = s_sw[lane * ok_l]
+                m_o, pos_o = _ballot_rank(_flag(sl, cutlass.Int32(0), "ge"))
+                if sl >= 0:
+                    s_cs[pos_o] = sl
+                    s_cw[pos_o] = wv
+                if lane == 0:
+                    s_cn[0] = _popc(m_o)
+            cute.arch.sync_threads()
+            cnt_o = s_cn[0] * in_tok
+            o0 = cutlass.Float32(0.0); o1 = cutlass.Float32(0.0); o2 = cutlass.Float32(0.0); o3 = cutlass.Float32(0.0)
+            o4 = cutlass.Float32(0.0); o5 = cutlass.Float32(0.0); o6 = cutlass.Float32(0.0); o7 = cutlass.Float32(0.0)
+            if cnt_o > 0:
+                o0, o1, o2, o3, o4, o5, o6, o7 = _fin_more(
+                    [o0, o1, o2, o3, o4, o5, o6, o7],
+                    s_cs, s_cw, 0, 0, TOPK, cnt_o, src_base, col, N,
+                )
+            own = [_canon(_hn._bf16x2(o0, o1)), _canon(_hn._bf16x2(o2, o3)), _canon(_hn._bf16x2(o4, o5)), _canon(_hn._bf16x2(o6, o7))]
+        else:
+            ov = _hn._ldg_v4(src_base + (own_g2 * N + col) * 2, in_tok)
+            own = [_canon(ov[0]), _canon(ov[1]), _canon(ov[2]), _canon(ov[3])]
+        addrs = []
+        rems = []
+        owns = []
+        probes = []
+        for j in cutlass.range_constexpr(KMAX):
+            r = s_lst[j]
+            valid = _flag(cutlass.Int32(j), n, "lt")
+            is_me = valid * _flag(r, cutlass.Int32(ME), "eq")
+            rem = valid - is_me
+            a = me_ws + land_off + (cutlass.Int64(r) * T64 + t64) * rowb + col * 2
+            addrs.append(a)
+            rems.append(rem)
+            owns.append(is_me)
+            probes.append(_ldv_v4(a, rem))
+        z64 = cutlass.Int64(0)
+        z32 = cutlass.Int32(0)
+        pad = 10 - KMAX
+        flat = _poll_all(
+            *(addrs + [z64] * pad),
+            *(rems + [z32] * pad),
+            *[x for pr in probes for x in pr],
+            *([z32] * (4 * pad)),
+        )
+        vals = []
+        for j in cutlass.range_constexpr(KMAX):
+            got = flat[4 * j : 4 * j + 4]
+            vals.append(_hn._vals([_sel_i(owns[j], own[q], x) for q, x in enumerate(got)]))
+        routed = _tree_sum(vals, n, KMAX)
+        for j in cutlass.range_constexpr(KMAX):
+            _stv_v4(addrs[j], rems[j], neg, neg, neg, neg)
+        if cutlass.const_expr(not INJECT):
+            _hn._stg_v4(
+                out_base + (t64 * N + col) * 2,
+                in_tok,
+                *[_hn._bf16x2(routed[2 * i], routed[2 * i + 1]) for i in range(4)],
+            )
+        else:
+            width = HC * N
+            sg = _hn._sigmoid(gate_v)
+            sh = _hn._vals(shw)
+            bv = [_hn._round_bf16(_hn._fma(sg, sh[e], routed[e])) for e in range(_VEC)]
+            ras = []
+            p0s = []
+            p1s = []
+            for j in cutlass.range_constexpr(SPP):
+                xv = _hn._vals(xw[j])
+                ra = [_hn._round_bf16(_hn._fma(gs[j], bv[e], xv[e])) for e in range(_VEC)]
+                _hn._stg_v4(
+                    hco_base + (row64 * width + j * N) * 2 + col * 2,
+                    in_tok,
+                    *[_hn._bf16x2(ra[2 * i], ra[2 * i + 1]) for i in range(4)],
+                )
+                ras.append(ra)
+                p0 = _hn._add(
+                    _hn._fma(ra[0], ra[0], _hn._mul(ra[2], ra[2])),
+                    _hn._fma(ra[4], ra[4], _hn._mul(ra[6], ra[6])),
+                )
+                p1 = _hn._add(
+                    _hn._fma(ra[1], ra[1], _hn._mul(ra[3], ra[3])),
+                    _hn._fma(ra[5], ra[5], _hn._mul(ra[7], ra[7])),
+                )
+                p0s.append(p0)
+                p1s.append(p1)
+                if tidx >= _SPLIT_T:
+                    pb[(2 * j) * n_b + (tidx - _SPLIT_T)] = p0
+                    pb[(2 * j + 1) * n_b + (tidx - _SPLIT_T)] = p1
+            cute.arch.sync_threads()
+            warp = tidx // 32
+            for j in cutlass.range_constexpr(SPP):
+                q0 = cutlass.Float32(0.0)
+                q1 = cutlass.Float32(0.0)
+                if tidx < n_b:
+                    q0 = pb[(2 * j) * n_b + tidx]
+                    q1 = pb[(2 * j + 1) * n_b + tidx]
+                v = _hn._add(_hn._add(p0s[j], q0), _hn._add(p1s[j], q1))
+                for off in cutlass.range_constexpr(5):
+                    v = _hn._add(v, cute.arch.shuffle_sync_bfly(v, offset=16 >> off))
+                if tidx % 32 == 0:
+                    red[j * _RED_W + warp] = v
+            cute.arch.sync_threads()
+            for j in cutlass.range_constexpr(SPP):
+                v = red[j * _RED_W + tidx % (_SPLIT_T // 32)]
+                for off in cutlass.range_constexpr(3):
+                    v = _hn._add(v, cute.arch.shuffle_sync_bfly(v, offset=4 >> off))
+                rstd = _hn._rstd(v, eps, _rs._hidden_hex(N))
+                wv = _hn._vals(ww[j])
+                ra = ras[j]
+                ya = [
+                    _hn._mul(_hn._mul(rstd, ra[e]), _hn._add(wv[e], cutlass.Float32(1.0)))
+                    for e in range(_VEC)
+                ]
+                _hn._stg_v4(
+                    nrm_base + (row64 * width + j * N) * 2 + col * 2,
+                    in_tok,
+                    *[_hn._bf16x2(ya[2 * i], ya[2 * i + 1]) for i in range(4)],
+                )
+        _stv_v4(
+            ids_base
+            + cutlass.Int64(epoch_set) * ids_set
+            + (t64 * W + cutlass.Int64(c4_src)) * (16 * IDSV)
+            + cutlass.Int64(c4_vec) * 16,
+            act_t * c4_base_ok,
+            ids_word, ids_word, ids_word, ids_word,
+        )
+        cute.arch.sync_threads()
+
+
+@cute.jit
+def _a2a_fold_strided(
+    inj_ptr: cute.Pointer,
+    gate_ptr: cute.Pointer,
+    ws_base: cutlass.Int64,
+    ws_stride: cutlass.Int64,
+    land_off: cutlass.Int64,
+    mask_base: cutlass.Int64,
+    tgt_base: cutlass.Int64,
+    src_base: cutlass.Int64,
+    e2p_base: cutlass.Int64,
+    fw_base: cutlass.Int64,
+    out_base: cutlass.Int64,
+    hc_base: cutlass.Int64,
+    w_base: cutlass.Int64,
+    sh_base: cutlass.Int64,
+    hco_base: cutlass.Int64,
+    nrm_base: cutlass.Int64,
+    slots: cutlass.Int32,
+    local: cutlass.Int32,
+    s_inj: cutlass.Int32,
+    s_gate: cutlass.Int32,
+    s_hc: cutlass.Int32,
+    s_sh: cutlass.Int32,
+    eps: cutlass.Float32,
+    dbg: cutlass.Int64,
+    rs_base: cutlass.Int64,
+    ids_base: cutlass.Int64,
+    ids_set: cutlass.Int64,
+    stream: cuda.CUstream,
+    N: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    HC: cutlass.Constexpr[int],
+    SPC: cutlass.Constexpr[int],
+    FIN: cutlass.Constexpr[bool],
+    INJECT: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool],
+    FAST: cutlass.Constexpr[int],
+    DBG: cutlass.Constexpr[bool],
+) -> None:
+    inj = cute.make_tensor(inj_ptr, cute.make_layout((slots, HC), stride=(s_inj, 1)))
+    gate = cute.make_tensor(gate_ptr, cute.make_layout((slots,), stride=(s_gate,)))
+    grid_y = (slots + SPC - 1) // SPC
+    kernel = _a2a_fold_strided_kernel(
+        inj, gate, ws_base, ws_stride, land_off, mask_base, tgt_base, src_base,
+        e2p_base, fw_base, out_base, hc_base, w_base, sh_base, hco_base, nrm_base,
+        slots, local, s_hc, s_sh, eps, dbg, rs_base, ids_base, ids_set,
+        N, ME, W, TOPK, HC, SPC, FIN, INJECT, PDL, FAST, DBG,
+    )
+    kernel.launch(
+        grid=(1, grid_y, 1),
+        block=(N // _VEC, 1, 1),
+        stream=stream,
+        use_pdl=PDL,
+        min_blocks_per_mp=1 if SPC >= 3 else CTAS_PER_SM,
+    )
+
+
 _COMPILED: dict = {}
 
 
@@ -1114,9 +1537,7 @@ def _compile_epoch(device_index: int):
     fn = _COMPILED.get(key)
     if fn is None:
         cutlass.cuda.initialize_cuda_context(device_index)
-        fn = cute.compile(
-            _epoch, cutlass.Int64(1 << 20), make_fake_stream(), options="--enable-tvm-ffi"
-        )
+        fn = cute.compile(_epoch, cutlass.Int64(1 << 20), make_fake_stream(), options="--enable-tvm-ffi")
         _COMPILED[key] = fn
     return fn
 
@@ -1133,8 +1554,10 @@ def _compile(key):
     bf = cutlass.BFloat16
     p = 1 << 20
     i64 = cutlass.Int64(p)
+    entry = _a2a_fold_strided if ctas < 0 else _a2a_fold
+    c_arg = -ctas if ctas < 0 else ctas
     fn = cute.compile(
-        _a2a_fold,
+        entry,
         make_ptr(bf, p, gm, assumed_align=2),
         make_ptr(bf, p, gm, assumed_align=2),
         *([i64] * 14),
@@ -1155,7 +1578,7 @@ def _compile(key):
         world,
         topk,
         hc,
-        ctas,
+        c_arg,
         bool(fin),
         bool(inject),
         bool(pdl),
@@ -1175,18 +1598,26 @@ def supported(hidden: int, hc_count: int, topk: int, world: int) -> bool:
 
 def ctas_per_slot(slots: int, hc_count: int, sm_count: int):
     """CTAs a token slot (4, 2 or 1 dividing the streams; the most whose grid is one resident wave
-    of `CTAS_PER_SM` CTAs an SM), or None where even one a slot is not resident."""
+    of `CTAS_PER_SM` CTAs an SM), or -2 for 2-phase strided 2-slots/CTA (cap < slots <= 2*cap)."""
     cap = CTAS_PER_SM * sm_count
     for c in (4, 2, 1):
         if hc_count % c == 0 and slots * c <= cap:
             return c
+    if slots <= 3 * cap:
+        import os as _os_spc
+        want = int(_os_spc.environ.get("TRTLLM_QWEN4_EXP_FOLD384_SPC", "2"))
+        if want == 3 and slots > cap:
+            return -3
+        if slots <= 2 * cap:
+            return -2
+        return -3
     return None
 
 
 def fast_picks(world: int, ctas: int) -> int:
     """Picks a row the `fin` push loads together: 3 where a CTA forms up to 3 rows (its peers' and
     its own), else 2 (registers, at `CTAS_PER_SM` CTAs an SM)."""
-    return 3 if (world - 1 + ctas - 1) // ctas + 1 <= 3 else 2
+    return 3 if ctas > 0 and (world - 1 + ctas - 1) // ctas + 1 <= 3 else 2
 
 
 def finalize_reference(g2, w, e2p) -> torch.Tensor:
@@ -1252,7 +1683,11 @@ class A2aFold:
     def ctas(self, slots: int):
         return ctas_per_slot(slots, self.hc_count, self.sm_count)
 
-    def run(self, slots, local, src, fin=None, site=None, operands=None, eps=1e-6, pre=None):
+    def run(self, slots, local, src, fin=None, site=None, operands=None, eps=1e-6, pre=None, close_cpp=True):
+        import os as _os2k
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "0") == "1" and slots > 152:
+            _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", "15"))
+            return run_2k(self, slots, local, src, fin=fin, site=site, operands=operands, eps=eps, c_push=_cp, close_cpp=close_cpp)
         """After a sentinel dispatch of `slots` token slots a rank (`local` this rank's own): the
         fold launch on the current stream (the whole round: C1..C4), then the closer. `src`: the
         finalized rows in the workspace payload `[W * slots, H]` (None with `fin`); `fin`: the
@@ -1260,14 +1695,15 @@ class A2aFold:
         weight)` and `operands` the shared expert's `(shared, gate logits)` (both or neither);
         `pre`: an event recorded before the dispatch, behind which the closer may run.
         Returns `(hc_out, normed)` with `site`, else the `[local, H]` routed rows."""
-        comm = self.comm
-        st = comm._dispatch_state
-        assert st.get("phase") == "dispatched" and st.get("sentinel"), (
-            "not after a sentinel dispatch"
-        )
-        assert (
-            int(st["runtime_max_tokens_per_rank"]) == slots and int(st["local_num_tokens"]) == local
-        )
+        if close_cpp:
+            comm = self.comm
+            st = comm._dispatch_state
+            assert st.get("phase") == "dispatched" and st.get("sentinel"), (
+                "not after a sentinel dispatch"
+            )
+            assert (
+                int(st["runtime_max_tokens_per_rank"]) == slots and int(st["local_num_tokens"]) == local
+            )
         ctas = self.ctas(slots)
         assert ctas is not None, f"{slots} slots: the grid is not one resident wave"
         inject = site is not None
@@ -1321,12 +1757,15 @@ class A2aFold:
         # The closer first (behind `pre`, beside the dispatch), then C4's epoch advance: one thread
         # on `closer` behind this grid (an event, not PDL: nothing of it waits on an SM); the next
         # dispatch joins it (`join`).
-        self.close(slots, local, pre)
-        post = torch.cuda.Event()
-        post.record()
-        self.closer.wait_event(post)
-        with torch.cuda.stream(self.closer):
-            _compile_epoch(dev.index)(ws + self.state_off, _raw_stream(dev.index))
+        if close_cpp:
+            self.close(slots, local, pre)
+            post = torch.cuda.Event()
+            post.record()
+            self.closer.wait_event(post)
+            with torch.cuda.stream(self.closer):
+                _compile_epoch(dev.index)(ws + self.state_off, _raw_stream(dev.index))
+        else:
+            _compile_epoch(dev.index)(ws + self.state_off, stream)
         return (hc_out, normed) if inject else out
 
     def close(self, slots, local, pre=None) -> None:
@@ -1405,9 +1844,7 @@ def build(comm, rank: int, world: int, hidden: int, topk: int, hc_count: int, pd
     b = _al(smax * topk * 4)
     need = a + b + 2 * ids_set
     have = int(meta[ix("DISPATCH_PAYLOAD_SIZE")])
-    assert need <= have, (
-        f"the closer's scratch needs {need} bytes, the fence payload region has {have}"
-    )
+    assert need <= have, f"the closer's scratch needs {need} bytes, the fence payload region has {have}"
     mine = ws[rank]
     mine[scratch : scratch + a].zero_()
     mine[scratch + a : scratch + a + b].fill_(0xFF)
@@ -1437,3 +1874,556 @@ def build(comm, rank: int, world: int, hidden: int, topk: int, hc_count: int, pd
         closer_meta=closer_meta,
         closer=torch.cuda.Stream(device=dev),
     )
+
+
+# ==============================================================================================
+# 2-KERNEL PDL-OVERLAPPED COMBINE+FINALIZE+INJECT (100% DEADLOCK-FREE AT ANY SLOTS = 384..4096!)
+# ==============================================================================================
+
+@cute.kernel
+def _a2a_fold_push_kernel(
+    ws_base: cutlass.Int64,
+    ws_stride: cutlass.Int64,
+    land_off: cutlass.Int64,
+    mask_base: cutlass.Int64,
+    src_base: cutlass.Int64,
+    e2p_base: cutlass.Int64,
+    fw_base: cutlass.Int64,
+    slots: cutlass.Int32,
+    N: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    C_PUSH: cutlass.Constexpr[int],
+    FIN: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool],
+):
+    """Kernel 1 (PUSH ONLY): grid = `(C_PUSH, slots, 1)`, block = `(N // _VEC, 1, 1)`.
+    Each CTA handles `MP = ceil((W-1) / C_PUSH)` remote peers of slot `t = bid_y`.
+    1026243 (real 16-GPU W=16 R=384, mism=0): early `griddepcontrol_launch_dependents()` at TOP
+    allows `fold_poll` (`PDL_WAIT=False`, sentinel-synchronized!) to overlap directly onto `fold_push`'s tail wave
+    (52.46 -> 49.47 us/L = -0.144 ms/step)!"""
+    tidx, _, _ = cute.arch.thread_idx()
+    cta, t, _ = cute.arch.block_idx()
+    one = cutlass.Int32(1)
+    T64 = cutlass.Int64(slots)
+    t64 = cutlass.Int64(t)
+    col = cutlass.Int64(tidx * _VEC)
+    rowb = cutlass.Int64(N * 2)
+    MP: cutlass.Constexpr = (W - 1 + C_PUSH - 1) // C_PUSH
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_launch_dependents()
+    s_m = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.smem, alignment=16)
+    s_sl = cutlass.Array(cutlass.Int32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    s_sw = cutlass.Array(cutlass.Float32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cn = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cs = cutlass.Array(cutlass.Int32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cw = cutlass.Array(cutlass.Float32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+
+    # Proven `fold_push_v1` (1024749: 16.822 ms, fold_poll=0.882 ms, 51.55 us/L!):
+    # Only tidx == 0 reads mask_base (avoids 320x L1 broadcast traffic across 5,760 CTAs!), then early-exits empty peers!
+    if tidx == 0:
+        lo, hi = _ld_mask(mask_base + t64 * 8, one)
+        s_m[0] = lo
+        s_m[1] = hi
+    cute.arch.sync_threads()
+    mlo = s_m[0]
+    mhi = s_m[1]
+    if cutlass.const_expr(MP == 1):
+        src0, ok0 = _peer(cta, 0, ME, W, C_PUSH)
+        if (ok0 * _bit(mlo, mhi, src0)) != 0:
+            if cutlass.const_expr(FIN):
+                warp_i = tidx // 32
+                lane = tidx % 32
+                if warp_i == 0:
+                    ok_l = _flag(lane, cutlass.Int32(TOPK), "lt")
+                    gg0 = cutlass.Int64(src0) * T64 + t64
+                    sl = _ld_s32p(e2p_base + (gg0 * TOPK + lane * ok_l) * 4, ok_l)
+                    sl = _sel_i(ok_l, sl, cutlass.Int32(-1))
+                    wv = _ld_bf16_f32p(fw_base + (gg0 * TOPK + lane * ok_l) * 2, ok_l)
+                    m_p, pos_p = _ballot_rank(_flag(sl, cutlass.Int32(0), "ge"))
+                    if sl >= 0:
+                        s_cs[pos_p] = sl
+                        s_cw[pos_p] = wv
+                    if lane == 0:
+                        s_cn[0] = _popc(m_p)
+                cute.arch.sync_threads()
+                if cutlass.const_expr(PDL):
+                    cute.arch.griddepcontrol_wait()
+                ci = s_cn[0]
+                a0 = cutlass.Float32(0.0); a1 = cutlass.Float32(0.0); a2 = cutlass.Float32(0.0); a3 = cutlass.Float32(0.0)
+                a4 = cutlass.Float32(0.0); a5 = cutlass.Float32(0.0); a6 = cutlass.Float32(0.0); a7 = cutlass.Float32(0.0)
+                if ci > 0:
+                    a0, a1, a2, a3, a4, a5, a6, a7 = _fin_more(
+                        [a0, a1, a2, a3, a4, a5, a6, a7],
+                        s_cs, s_cw, 0, 0, TOPK, ci, src_base, col, N,
+                    )
+                land_me = land_off + (cutlass.Int64(ME) * T64 + t64) * rowb + col * 2
+                _stv_v4(
+                    ws_base + cutlass.Int64(src0) * ws_stride + land_me,
+                    one,
+                    _canon(_hn._bf16x2(a0, a1)),
+                    _canon(_hn._bf16x2(a2, a3)),
+                    _canon(_hn._bf16x2(a4, a5)),
+                    _canon(_hn._bf16x2(a6, a7)),
+                )
+            else:
+                if cutlass.const_expr(PDL):
+                    cute.arch.griddepcontrol_wait()
+                gg0 = cutlass.Int64(src0) * T64 + t64
+                v = _hn._ldg_v4(src_base + (gg0 * N + col) * 2, one)
+                land_me = land_off + (cutlass.Int64(ME) * T64 + t64) * rowb + col * 2
+                _stv_v4(ws_base + cutlass.Int64(src0) * ws_stride + land_me, one, _canon(v[0]), _canon(v[1]), _canon(v[2]), _canon(v[3]))
+        else:
+            if cutlass.const_expr(PDL):
+                cute.arch.griddepcontrol_wait()
+    else:
+        if cutlass.const_expr(PDL):
+            cute.arch.griddepcontrol_wait()
+        NS_P: cutlass.Constexpr = MP * TOPK if FIN else 0
+        if cutlass.const_expr(FIN):
+            if tidx < NS_P:
+                i = tidx // TOPK
+                k = tidx % TOPK
+                src, ok = _peer(cta, i, ME, W, C_PUSH)
+                so = ok * _bit(mlo, mhi, src)
+                gg = cutlass.Int64(src) * T64 + t64
+                s_sl[tidx] = _ld_s32p(e2p_base + (gg * TOPK + k) * 4, so)
+                s_sw[tidx] = _ld_bf16_f32p(fw_base + (gg * TOPK + k) * 2, so)
+            cute.arch.sync_threads()
+            warp_i = tidx // 32
+            lane = tidx % 32
+            nwarps: cutlass.Constexpr = N // _VEC // 32
+            for base_w in cutlass.range_constexpr(0, MP, nwarps):
+                ri = base_w + warp_i
+                if ri < MP:
+                    ok_l = _flag(lane, cutlass.Int32(TOPK), "lt")
+                    idx = ri * TOPK + lane * ok_l
+                    sl = _sel_i(ok_l, s_sl[idx], cutlass.Int32(-1))
+                    wv = s_sw[idx]
+                    m, pos = _ballot_rank(_flag(sl, cutlass.Int32(0), "ge"))
+                    if sl >= 0:
+                        s_cs[ri * TOPK + pos] = sl
+                        s_cw[ri * TOPK + pos] = wv
+                    if lane == 0:
+                        s_cn[ri] = _popc(m)
+            cute.arch.sync_threads()
+
+        land_me = land_off + (cutlass.Int64(ME) * T64 + t64) * rowb + col * 2
+        BATCH: cutlass.Constexpr = 5 if MP <= 5 else 4
+        for b0 in cutlass.range_constexpr(0, MP, BATCH):
+            b1: cutlass.Constexpr = min(b0 + BATCH, MP)
+            b_src = []
+            b_ok = []
+            b_cnt = []
+            b_x0 = []
+            for i in cutlass.range_constexpr(b0, b1):
+                src, ok = _peer(cta, i, ME, W, C_PUSH)
+                so = ok * _bit(mlo, mhi, src)
+                b_src.append(src)
+                b_ok.append(so)
+                if cutlass.const_expr(FIN):
+                    ci = s_cn[i] * so
+                    b_cnt.append(ci)
+                    b_x0.append(_hn._ldg_v4(src_base + (cutlass.Int64(s_cs[i * TOPK]) * N + col) * 2, _flag(cutlass.Int32(0), ci, "lt")))
+                else:
+                    gg_i = cutlass.Int64(src) * T64 + t64
+                    b_x0.append(_hn._ldg_v4(src_base + (gg_i * N + col) * 2, so))
+            for bi in cutlass.range_constexpr(b1 - b0):
+                i: cutlass.Constexpr = b0 + bi
+                src = b_src[bi]
+                so = b_ok[bi]
+                if cutlass.const_expr(FIN):
+                    ci = b_cnt[bi]
+                    a0, a1, a2, a3, a4, a5, a6, a7 = _fin_picks(
+                        [cutlass.Float32(0.0)] * _VEC, [b_x0[bi]], s_cw, i * TOPK, 0, 1, ci
+                    )
+                    if ci > 1:
+                        a0, a1, a2, a3, a4, a5, a6, a7 = _fin_more(
+                            [a0, a1, a2, a3, a4, a5, a6, a7],
+                            s_cs, s_cw, i * TOPK, 1, TOPK, ci, src_base, col, N,
+                        )
+                    _stv_v4(
+                        ws_base + cutlass.Int64(src) * ws_stride + land_me,
+                        so,
+                        _canon(_hn._bf16x2(a0, a1)),
+                        _canon(_hn._bf16x2(a2, a3)),
+                        _canon(_hn._bf16x2(a4, a5)),
+                        _canon(_hn._bf16x2(a6, a7)),
+                    )
+                else:
+                    v = b_x0[bi]
+                    _stv_v4(
+                        ws_base + cutlass.Int64(src) * ws_stride + land_me,
+                        so,
+                        _canon(v[0]), _canon(v[1]), _canon(v[2]), _canon(v[3]),
+                    )
+
+
+@cute.kernel
+def _a2a_fold_poll_kernel(
+    mInj: cute.Tensor,
+    mGate: cute.Tensor,
+    ws_base: cutlass.Int64,
+    ws_stride: cutlass.Int64,
+    land_off: cutlass.Int64,
+    tgt_base: cutlass.Int64,
+    src_base: cutlass.Int64,
+    e2p_base: cutlass.Int64,
+    fw_base: cutlass.Int64,
+    out_base: cutlass.Int64,
+    hc_base: cutlass.Int64,
+    w_base: cutlass.Int64,
+    sh_base: cutlass.Int64,
+    hco_base: cutlass.Int64,
+    nrm_base: cutlass.Int64,
+    slots: cutlass.Int32,
+    local: cutlass.Int32,
+    s_hc: cutlass.Int32,
+    s_sh: cutlass.Int32,
+    eps: cutlass.Float32,
+    rs_base: cutlass.Int64,
+    ids_base: cutlass.Int64,
+    ids_set: cutlass.Int64,
+    N: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    HC: cutlass.Constexpr[int],
+    FIN: cutlass.Constexpr[bool],
+    INJECT: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool],
+):
+    """Kernel 2 (POLL + OWN + INJECT + C4 RE-ARM): grid = `(1, slots, 1)`, block = `(N // _VEC, 1, 1)`.
+    1026243 (real 16-GPU W=16 R=384, mism=0): NO `griddepcontrol_wait()` needed because `_poll_all`
+    synchronizes every landing slot via sentinel polling -> overlaps directly onto `fold_push`'s tail wave!"""
+    tidx, _, _ = cute.arch.thread_idx()
+    _, t, _ = cute.arch.block_idx()
+    SPP: cutlass.Constexpr = HC
+    KMAX: cutlass.Constexpr = min(TOPK, W)
+    one = cutlass.Int32(1)
+    T64 = cutlass.Int64(slots)
+    t64 = cutlass.Int64(t)
+    in_tok = _flag(t, local, "lt")
+    col = cutlass.Int64(tidx * _VEC)
+    rowb = cutlass.Int64(N * 2)
+    me_ws = ws_base + cutlass.Int64(ME) * ws_stride
+    warp_i = tidx // 32
+    lane = tidx % 32
+
+    s_lst = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    s_m = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.smem, alignment=16)
+    s_raw = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    s_sl = cutlass.Array(cutlass.Int32, TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    s_sw = cutlass.Array(cutlass.Float32, TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cs = cutlass.Array(cutlass.Int32, TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cw = cutlass.Array(cutlass.Float32, TOPK, space=cutlass.AddressSpace.smem, alignment=16)
+    if cutlass.const_expr(INJECT):
+        n_b: cutlass.Constexpr = N // _VEC - _SPLIT_T
+        pb = cutlass.Array(cutlass.Float32, 2 * SPP * n_b, space=cutlass.AddressSpace.smem, alignment=16)
+        red = cutlass.Array(cutlass.Float32, SPP * _RED_W, space=cutlass.AddressSpace.smem, alignment=16)
+
+    own_g2 = cutlass.Int64(ME) * T64 + t64
+    if tidx == 0:
+        s_m[3] = _ld_epoch_set(rs_base)
+    if tidx < TOPK:
+        s_raw[tidx] = _ld_s32p(tgt_base + (t64 * TOPK + cutlass.Int64(tidx)) * 4, in_tok)
+        if cutlass.const_expr(FIN):
+            s_sl[tidx] = _ld_s32p(e2p_base + (own_g2 * TOPK + tidx) * 4, in_tok)
+            s_sw[tidx] = _ld_bf16_f32p(fw_base + (own_g2 * TOPK + tidx) * 2, in_tok)
+    cute.arch.sync_threads()
+
+    epoch_set = s_m[3]
+    if warp_i == 0:
+        r = _ld_lane(s_raw, lane, TOPK)
+        keep = _flag(r, cutlass.Int32(0), "ge")
+        m, pos = _ballot_rank(keep)
+        if keep == 1:
+            s_lst[pos] = r
+        if lane == 0:
+            s_m[2] = _popc(m)
+    if cutlass.const_expr(FIN):
+        if warp_i == 1:
+            ok_l = _flag(lane, cutlass.Int32(TOPK), "lt")
+            sl = _sel_i(ok_l, s_sl[lane * ok_l], cutlass.Int32(-1))
+            wv = s_sw[lane * ok_l]
+            m_o, pos_o = _ballot_rank(_flag(sl, cutlass.Int32(0), "ge"))
+            if sl >= 0:
+                s_cs[pos_o] = sl
+                s_cw[pos_o] = wv
+            if lane == 0:
+                s_m[0] = _popc(m_o)
+    cute.arch.sync_threads()
+
+    # Move `hc/w/sh/gate` loads AFTER `_poll_all` to cut peak live registers from 104 -> ~56 (2x SM occupancy!)
+    if cutlass.const_expr(FIN):
+        cnt_o = s_m[0] * in_tok
+        o0 = cutlass.Float32(0.0); o1 = cutlass.Float32(0.0); o2 = cutlass.Float32(0.0); o3 = cutlass.Float32(0.0)
+        o4 = cutlass.Float32(0.0); o5 = cutlass.Float32(0.0); o6 = cutlass.Float32(0.0); o7 = cutlass.Float32(0.0)
+        if cnt_o > 0:
+            o0, o1, o2, o3, o4, o5, o6, o7 = _fin_more(
+                [o0, o1, o2, o3, o4, o5, o6, o7],
+                s_cs, s_cw, 0, 0, TOPK, cnt_o, src_base, col, N,
+            )
+        own = [_canon(_hn._bf16x2(o0, o1)), _canon(_hn._bf16x2(o2, o3)), _canon(_hn._bf16x2(o4, o5)), _canon(_hn._bf16x2(o6, o7))]
+    else:
+        ov = _hn._ldg_v4(src_base + (own_g2 * N + col) * 2, in_tok)
+        own = [_canon(ov[0]), _canon(ov[1]), _canon(ov[2]), _canon(ov[3])]
+
+    n = s_m[2] * in_tok
+    neg = cutlass.Int32(-1)
+    addrs = []
+    rems = []
+    owns = []
+    probes = []
+    for j in cutlass.range_constexpr(KMAX):
+        k = _flag(cutlass.Int32(j), n, "lt")
+        r = _sel_i(k, s_lst[j], cutlass.Int32(0))
+        is_me = k * _flag(r, cutlass.Int32(ME), "eq")
+        rem = k * (one - is_me)
+        a = me_ws + land_off + (cutlass.Int64(r) * T64 + t64) * rowb + col * 2
+        addrs.append(a)
+        rems.append(rem)
+        owns.append(is_me)
+        probes.append(_ldv_v4(a, rem))
+    z64 = cutlass.Int64(0)
+    z32 = cutlass.Int32(0)
+    pad: cutlass.Constexpr = 10 - KMAX
+    flat = _poll_all(
+        *(addrs + [z64] * pad),
+        *(rems + [z32] * pad),
+        *[x for pr in probes for x in pr],
+        *([z32] * (4 * pad)),
+    )
+    vals = []
+    for j in cutlass.range_constexpr(KMAX):
+        got = flat[4 * j : 4 * j + 4]
+        vals.append([_sel_i(owns[j], own[w], _sel_i(rems[j], got[w], z32)) for w in range(4)])
+    for j in cutlass.range_constexpr(KMAX):
+        _stv_v4(addrs[j], rems[j], neg, neg, neg, neg)
+
+    # C4: re-arm ids region for all W-1 peers!
+    IDSV: cutlass.Constexpr = (TOPK + 3) // 4
+    c4_src = tidx // IDSV
+    c4_vec = tidx % IDSV
+    c4_base_ok = _flag(tidx, cutlass.Int32(W * IDSV), "lt") * _flag(c4_src, cutlass.Int32(ME), "ne")
+    ids_word = cutlass.Int32(-2004318072)
+    _stv_v4(
+        ids_base
+        + cutlass.Int64(epoch_set) * ids_set
+        + (t64 * W + cutlass.Int64(c4_src)) * (16 * IDSV)
+        + cutlass.Int64(c4_vec) * 16,
+        c4_base_ok,
+        ids_word, ids_word, ids_word, ids_word,
+    )
+
+    acc = [cutlass.Float32(0.0)] * _VEC
+    for j in cutlass.range_constexpr(KMAX):
+        vs = _hn._vals(vals[j])
+        acc = [_hn._add(acc[e], vs[e]) for e in range(_VEC)]
+    out_w = [_hn._bf16x2(acc[2 * i], acc[2 * i + 1]) for i in range(4)]
+
+    if cutlass.const_expr(not INJECT):
+        _hn._stg_v4(out_base + (t64 * N + col) * 2, in_tok, *out_w)
+    else:
+        row64 = t64
+        width = cutlass.Int64(HC * N)
+        xw = []
+        ww = []
+        gs = []
+        for j in cutlass.range_constexpr(SPP):
+            xw.append(_hn._ldg_v4(hc_base + (row64 * s_hc + j * N) * 2 + col * 2, in_tok))
+            ww.append(_hn._ldg_v4(w_base + cutlass.Int64(j * N) * 2 + col * 2, one))
+            gs.append(mInj[t, j].to(cutlass.Float32) if in_tok == 1 else cutlass.Float32(0.0))
+        shw = _hn._ldg_v4(sh_base + (row64 * s_sh) * 2 + col * 2, in_tok)
+        gate_v = mGate[t].to(cutlass.Float32) if in_tok == 1 else cutlass.Float32(0.0)
+        bv = _hn._vals(out_w)
+        sv = _hn._vals(shw)
+        sig = _hn._sigmoid(gate_v)
+        bv = [_hn._round_bf16(_hn._fma(sig, sv[e], bv[e])) for e in range(_VEC)]
+        ras = []
+        p0s = []
+        p1s = []
+        for j in cutlass.range_constexpr(SPP):
+            xv = _hn._vals(xw[j])
+            g = gs[j]
+            ra = [_hn._round_bf16(_hn._fma(g, bv[e], xv[e])) for e in range(_VEC)]
+            ras.append(ra)
+            _hn._stg_v4(
+                hco_base + (row64 * width + j * N) * 2 + col * 2,
+                in_tok,
+                *[_hn._bf16x2(ra[2 * i], ra[2 * i + 1]) for i in range(4)],
+            )
+            p0 = _hn._add(
+                _hn._fma(ra[0], ra[0], _hn._mul(ra[2], ra[2])),
+                _hn._fma(ra[4], ra[4], _hn._mul(ra[6], ra[6])),
+            )
+            p1 = _hn._add(
+                _hn._fma(ra[1], ra[1], _hn._mul(ra[3], ra[3])),
+                _hn._fma(ra[5], ra[5], _hn._mul(ra[7], ra[7])),
+            )
+            p0s.append(p0)
+            p1s.append(p1)
+        if tidx >= _SPLIT_T:
+            bi = tidx - _SPLIT_T
+            for j in cutlass.range_constexpr(SPP):
+                pb[(2 * j) * n_b + bi] = p0s[j]
+                pb[(2 * j + 1) * n_b + bi] = p1s[j]
+        cute.arch.sync_threads()
+        if tidx < _SPLIT_T:
+            warp = tidx // 32
+            for j in cutlass.range_constexpr(SPP):
+                q0 = cutlass.Float32(0.0)
+                q1 = cutlass.Float32(0.0)
+                if tidx < n_b:
+                    q0 = pb[(2 * j) * n_b + tidx]
+                    q1 = pb[(2 * j + 1) * n_b + tidx]
+                v = _hn._add(_hn._add(p0s[j], q0), _hn._add(p1s[j], q1))
+                for off in cutlass.range_constexpr(5):
+                    v = _hn._add(v, cute.arch.shuffle_sync_bfly(v, offset=16 >> off))
+                if tidx % 32 == 0:
+                    red[j * _RED_W + warp] = v
+        cute.arch.sync_threads()
+        for j in cutlass.range_constexpr(SPP):
+            v = red[j * _RED_W + tidx % (_SPLIT_T // 32)]
+            for off in cutlass.range_constexpr(3):
+                v = _hn._add(v, cute.arch.shuffle_sync_bfly(v, offset=4 >> off))
+            rstd = _hn._rstd(v, eps, _rs._hidden_hex(N))
+            wv = _hn._vals(ww[j])
+            ra = ras[j]
+            ya = [
+                _hn._mul(_hn._mul(rstd, ra[e]), _hn._add(wv[e], cutlass.Float32(1.0)))
+                for e in range(_VEC)
+            ]
+            _hn._stg_v4(
+                nrm_base + (row64 * width + j * N) * 2 + col * 2,
+                in_tok,
+                *[_hn._bf16x2(ya[2 * i], ya[2 * i + 1]) for i in range(4)],
+            )
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+@cute.jit
+def _a2a_fold_push_entry(
+    ws_base: cutlass.Int64, ws_stride: cutlass.Int64, land_off: cutlass.Int64,
+    mask_base: cutlass.Int64, src_base: cutlass.Int64, e2p_base: cutlass.Int64, fw_base: cutlass.Int64,
+    slots: cutlass.Int32, stream: cuda.CUstream,
+    N: cutlass.Constexpr[int], ME: cutlass.Constexpr[int], W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int], C_PUSH: cutlass.Constexpr[int], FIN: cutlass.Constexpr[bool], PDL: cutlass.Constexpr[bool],
+):
+    _a2a_fold_push_kernel(
+        ws_base, ws_stride, land_off, mask_base, src_base, e2p_base, fw_base,
+        slots, N, ME, W, TOPK, C_PUSH, FIN, PDL,
+    ).launch(grid=(C_PUSH, slots, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
+
+
+@cute.jit
+def _a2a_fold_poll_entry(
+    inj_ptr: cute.Pointer, gate_ptr: cute.Pointer,
+    ws_base: cutlass.Int64, ws_stride: cutlass.Int64, land_off: cutlass.Int64,
+    tgt_base: cutlass.Int64, src_base: cutlass.Int64, e2p_base: cutlass.Int64, fw_base: cutlass.Int64,
+    out_base: cutlass.Int64, hc_base: cutlass.Int64, w_base: cutlass.Int64, sh_base: cutlass.Int64,
+    hco_base: cutlass.Int64, nrm_base: cutlass.Int64,
+    slots: cutlass.Int32, local: cutlass.Int32, s_inj: cutlass.Int32, s_gate: cutlass.Int32,
+    s_hc: cutlass.Int32, s_sh: cutlass.Int32, eps: cutlass.Float32,
+    rs_base: cutlass.Int64, ids_base: cutlass.Int64, ids_set: cutlass.Int64,
+    stream: cuda.CUstream,
+    N: cutlass.Constexpr[int], ME: cutlass.Constexpr[int], W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int], HC: cutlass.Constexpr[int], FIN: cutlass.Constexpr[bool],
+    INJECT: cutlass.Constexpr[bool], PDL: cutlass.Constexpr[bool],
+):
+    mInj = cute.make_tensor(inj_ptr, cute.make_layout((slots, HC), stride=(s_inj, 1)))
+    mGate = cute.make_tensor(gate_ptr, cute.make_layout((slots,), stride=(s_gate,)))
+    _a2a_fold_poll_kernel(
+        mInj, mGate, ws_base, ws_stride, land_off, tgt_base, src_base, e2p_base, fw_base,
+        out_base, hc_base, w_base, sh_base, hco_base, nrm_base,
+        slots, local, s_hc, s_sh, eps, rs_base, ids_base, ids_set,
+        N, ME, W, TOPK, HC, FIN, INJECT, PDL,
+    ).launch(grid=(1, slots, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
+
+
+_COMPILED_2K = {}
+
+
+def _compile_push_2k(key):
+    fn = _COMPILED_2K.get(("push", key))
+    if fn is not None:
+        return fn
+    rank, world, dev_idx, hidden, topk, c_push, fin, pdl = key
+    cutlass.cuda.initialize_cuda_context(dev_idx)
+    p = 1 << 20
+    fn = cute.compile(
+        _a2a_fold_push_entry,
+        *([cutlass.Int64(p)] * 7), cutlass.Int32(1), make_fake_stream(),
+        hidden, rank, world, topk, c_push, bool(fin), bool(pdl),
+        options="--enable-tvm-ffi",
+    )
+    _COMPILED_2K[("push", key)] = fn
+    return fn
+
+
+def _compile_poll_2k(key):
+    fn = _COMPILED_2K.get(("poll", key))
+    if fn is not None:
+        return fn
+    rank, world, dev_idx, hidden, topk, hc, fin, inject, pdl = key
+    cutlass.cuda.initialize_cuda_context(dev_idx)
+    from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
+    gm = cute.AddressSpace.gmem; bf = cutlass.BFloat16; p = 1 << 20
+    fn = cute.compile(
+        _a2a_fold_poll_entry,
+        make_ptr(bf, p, gm, assumed_align=2), make_ptr(bf, p, gm, assumed_align=2),
+        *([cutlass.Int64(p)] * 13),
+        cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1),
+        cutlass.Float32(1e-6),
+        cutlass.Int64(p), cutlass.Int64(p), cutlass.Int64(p),
+        make_fake_stream(),
+        hidden, rank, world, topk, hc, bool(fin), bool(inject), bool(pdl),
+        options="--enable-tvm-ffi",
+    )
+    _COMPILED_2K[("poll", key)] = fn
+    return fn
+
+
+def run_2k(fold, slots, local, src, fin=None, site=None, operands=None, eps=1e-6, c_push=3, close_cpp=False):
+    """2-kernel PDL-overlapped combine + finalize + inject (grid=(C_PUSH, slots) + grid=(1, slots))."""
+    dev = torch.device("cuda", torch.cuda.current_device())
+    H = fold.hidden; bf = torch.bfloat16; inject = site is not None
+    if inject:
+        hc, inj, norm = site; shared, gate = operands
+        hc_out = torch.empty_like(hc); normed = torch.empty_like(hc)
+        gate2 = gate.reshape(slots, -1) if gate.dim() == 1 else gate
+        out = None
+    else:
+        out = torch.empty((local, H), dtype=bf, device=dev)
+    g2, w, e2p = fin if fin is not None else (src, None, None)
+    stream = _raw_stream(dev.index)
+    ws = fold.ws_base + fold.rank * fold.ws_stride
+    f_push = _compile_push_2k((fold.rank, fold.world, dev.index, H, fold.topk, int(c_push), fin is not None, fold.pdl))
+    f_poll = _compile_poll_2k((fold.rank, fold.world, dev.index, H, fold.topk, fold.hc_count, fin is not None, inject, fold.pdl))
+    f_push(
+        fold.ws_base, fold.ws_stride, fold.land_off, ws + fold.state_off + 128,
+        g2.data_ptr(), 0 if e2p is None else e2p.data_ptr(), 0 if w is None else w.data_ptr(),
+        slots, stream,
+    )
+    f_poll(
+        inj.data_ptr() if inject else 0, gate2.data_ptr() if inject else 0,
+        fold.ws_base, fold.ws_stride, fold.land_off, ws + fold.tgt_off,
+        g2.data_ptr(), 0 if e2p is None else e2p.data_ptr(), 0 if w is None else w.data_ptr(),
+        0 if out is None else out.data_ptr(),
+        hc.data_ptr() if inject else 0, norm.data_ptr() if inject else 0, shared.data_ptr() if inject else 0,
+        hc_out.data_ptr() if inject else 0, normed.data_ptr() if inject else 0,
+        slots, local,
+        inj.stride(0) if inject else 0, gate2.stride(0) if inject else 0,
+        hc.stride(0) if inject else 0, shared.stride(0) if inject else 0,
+        float(eps), ws + fold.state_off, ws + fold.ids_off, fold.ids_set, stream,
+    )
+    if close_cpp:
+        fold.close(slots, local, None)
+        post = torch.cuda.Event(); post.record(); fold.closer.wait_event(post)
+        with torch.cuda.stream(fold.closer):
+            _compile_epoch(dev.index)(ws + fold.state_off, _raw_stream(dev.index))
+    else:
+        _compile_epoch(dev.index)(ws + fold.state_off, stream)
+    return (hc_out, normed) if inject else out

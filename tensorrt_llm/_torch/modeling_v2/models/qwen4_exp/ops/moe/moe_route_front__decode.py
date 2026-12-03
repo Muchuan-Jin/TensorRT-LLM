@@ -67,7 +67,7 @@ MAX_ROWS = 1024
 LEAN_MAX_ROWS = 256
 WIDE_MAX_ROWS = 2048
 #: Rows an `ids32` routing-only launch takes (routed rows as an all-to-all dispatch receives them).
-IDS32_MAX_ROWS = 4096
+IDS32_MAX_ROWS = 6144 if os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_6144") == "1" else 4096
 #: "1": the lean form releases FC1 right after its wait instead of at its start (opt-in, bitwise).
 LEAN_WAIT_ENV = "TRTLLM_QWEN4_EXP_DP_ROUTE_FRONT_LEAN_WAIT"
 _SF_VEC = 16
@@ -204,6 +204,7 @@ def compile_front(
     )
     if (
         not 1 <= rows <= (IDS32_MAX_ROWS if ids32 else WIDE_MAX_ROWS)
+        or (rows > 4096 and (rows != 6144 or num_local != 32))
         or (ids_in and not route_only)
         or (ids32 and not ids_in)
         or not MoeRouteFrontKernel.supports(ids_in=ids_in, fast2=int(key[6]), **config)

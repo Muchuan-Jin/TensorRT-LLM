@@ -19,6 +19,7 @@ and the routing cluster only builds the masks, picks and tables from them.
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Union
 
 import cutlass
@@ -371,6 +372,13 @@ def _shape_error(
         return f"cluster={cluster} must be {ROUTE_CLUSTER} or {ROUTE_CLUSTER_WIDE}"
     # token-mask words per expert: up to 4 / 1 (routed rows: up to 8 with clusters of 16)
     max_tpc = (256 if ids_in else 128) if cluster == ROUTE_CLUSTER_WIDE else 32
+    # DEP16 at 96 requests: 12 pre-routed tokens per warp, 384 mask words per CTA.
+    extended = (
+        num_rows == 6144 and num_local == 32 and ids_in and cluster == ROUTE_CLUSTER_WIDE
+        and threads == ROUTE_THREADS and os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_6144") == "1"
+    )
+    if extended:
+        max_tpc = 384
     if not 1 <= num_rows <= cluster * max_tpc:
         return f"num_rows={num_rows} must be in [1, {cluster * max_tpc}] with clusters of {cluster}"
     if top_k != 10:
@@ -390,7 +398,7 @@ def _shape_error(
     if num_local * mw > threads:
         return "one thread per token-mask word: num_local * ceil(TPC / 32) <= threads"
     tpw = -(-tpc // (threads // 32))
-    if tpw > (8 if ids_in else 4):
+    if tpw > (8 if ids_in else 4) and not extended:
         return "at most four tokens per warp (eight over routed rows, ids_in)"
     if tpw > 2 and not (ids_in or int(fast2)):
         return "three or four tokens a warp only on the one-token fast path (fast2) or over routed rows (ids_in)"
@@ -554,6 +562,13 @@ class MoeRouteFrontKernel:
         self.o_wsum = (mw + 4) * nl
         self.o_pick = (mw + 4) * nl + 32
         self.smem_words = self.o_pick + self.tpc * top_k + 16
+        self.word_prefix = (
+            ids32 and route_only and num_rows == 6144 and num_local == 32
+            and os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_PREFIX") == "1"
+        )
+        self.o_word_prefix = self.smem_words
+        if self.word_prefix:
+            self.smem_words += mw * nl
         self.lean = lean
         if lean:
             # receive buffer: cluster x num_local count words (16-byte aligned), then the mbarrier (8-byte aligned)
@@ -814,7 +829,11 @@ class MoeRouteFrontKernel:
                 # three or four mask words an expert (past 1024 rows)
                 wcnt = Int32(0)
                 for wi in cutlass.range_constexpr(mw):
-                    wcnt = wcnt + _popc(_ld_shared(smask + (tidx * Int32(mw) + Int32(wi)) * 4))
+                    word = tidx * Int32(mw) + Int32(wi)
+                    if const_expr(self.word_prefix):
+                        # Exclusive count before this mask word, shared by every pick of the expert.
+                        _st_shared(base + (Int32(self.o_word_prefix) + word) * 4, wcnt)
+                    wcnt = wcnt + _popc(_ld_shared(smask + word * 4))
                 _st_shared(scnt + tidx * 4, wcnt)
         # The 8 CTAs' counts through distributed shared memory.
         _cluster_arrive_release()
@@ -885,6 +904,11 @@ class MoeRouteFrontKernel:
                         rank = _ld_shared(spre + pick * 4) + _popc(
                             _ld_shared(smask + pick * 4) & _below(tl)
                         )
+                    elif const_expr(self.word_prefix):
+                        word = pick * Int32(mw) + tl // Int32(32)
+                        prior = _ld_shared(base + (Int32(self.o_word_prefix) + word) * 4)
+                        mask = _ld_shared(smask + word * 4)
+                        rank = _ld_shared(spre + pick * 4) + prior + _popc(mask & _below(tl % Int32(32)))
                     elif const_expr(mw > 2):
                         # tokens before tl over three or four words: every word below tl // 32 whole,
                         # word tl // 32 below tl % 32, none above
