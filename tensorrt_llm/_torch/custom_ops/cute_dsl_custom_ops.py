@@ -1072,7 +1072,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             **kwargs,
         ) -> List[Tuple[int, int]]:
             # Early exit: Check SM version - CuteDSL NVFP4 only supports SM 100 and SM 103
-            if (sm_version := get_sm_version()) not in (100, 103):
+            if (sm_version := get_sm_version()) not in (100, 103, 107):
                 logger.debug(
                     f"CuteDSL: SM version {sm_version} is not supported. "
                     f"CuteDSL NVFP4 only supports SM 100 (B200) and SM 103 (B300). Skipping all tactics."
@@ -1650,7 +1650,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             for automatic backend selection with better performance.
         """
         # Validate SM version before attempting to use CuteDSL
-        if (sm_version := get_sm_version()) not in (100, 103):
+        if (sm_version := get_sm_version()) not in (100, 103, 107):
             raise ValueError(
                 f"CuteDSL NVFP4 backend requires SM 100 (B200) or SM 103 (B300), but got SM {sm_version}. "
                 f"Please use nvfp4_gemm with backend='auto' for automatic backend selection."
@@ -1734,7 +1734,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             **kwargs,
         ) -> List[Tuple[int, int]]:
             # Early exit: Check SM version
-            if (sm_version := get_sm_version()) not in (100, 103):
+            if (sm_version := get_sm_version()) not in (100, 103, 107):
                 logger.debug(
                     f"CuteDSL SwiGLU: SM version {sm_version} is not supported. "
                     f"CuteDSL NVFP4 SwiGLU only supports SM 100 (B200) and SM 103 (B300). Skipping all tactics."
@@ -2109,7 +2109,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         Returns:
             Output tensor [m, n//2] in bfloat16 after SwiGLU fusion.
         """
-        if (sm_version := get_sm_version()) not in (100, 103):
+        if (sm_version := get_sm_version()) not in (100, 103, 107):
             raise ValueError(
                 f"CuteDSL NVFP4 SwiGLU backend requires SM 100 (B200) or SM 103 (B300), "
                 f"but got SM {sm_version}.")
@@ -2200,7 +2200,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         Returns:
             Output tensor [m, n] in bfloat16 after non-gated GELU(tanh).
         """
-        if (sm_version := get_sm_version()) not in (100, 103):
+        if (sm_version := get_sm_version()) not in (100, 103, 107):
             raise ValueError(
                 f"CuteDSL NVFP4 GELU backend requires SM 100 (B200) or SM 103 (B300), "
                 f"but got SM {sm_version}.")
@@ -2641,7 +2641,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 fp4_output: [m, n//4] in FP4 packed format
                 output_sf: Scale factors for the output (1D)
         """
-        if (sm_version := get_sm_version()) not in (100, 103):
+        if (sm_version := get_sm_version()) not in (100, 103, 107):
             raise ValueError(
                 f"CuteDSL NVFP4 SwiGLU FP4Out requires SM 100 or SM 103, "
                 f"but got SM {sm_version}.")
@@ -2741,7 +2741,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 fp4_output: [m, n//2] in FP4 packed format
                 output_sf: Scale factors for the output (1D)
         """
-        if (sm_version := get_sm_version()) not in (100, 103):
+        if (sm_version := get_sm_version()) not in (100, 103, 107):
             raise ValueError(
                 f"CuteDSL NVFP4 GELU FP4Out requires SM 100 or SM 103, "
                 f"but got SM {sm_version}.")
@@ -3088,7 +3088,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 fp4_output: [m, n//2] in FP4 packed format
                 raw_sf: [m, n//16] raw block scales (fp32)
         """
-        if (sm_version := get_sm_version()) not in (100, 103):
+        if (sm_version := get_sm_version()) not in (100, 103, 107):
             raise ValueError(
                 f"CuteDSL NVFP4 GELU Deferred FP4Out requires SM 100 or SM 103, "
                 f"but got SM {sm_version}.")
@@ -3156,7 +3156,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             self.output_dtype = output_dtype
             self.scaling_vector_size = scaling_vector_size
 
-            if (sm_version := get_sm_version()) not in (100, 103):
+            if (sm_version := get_sm_version()) not in (100, 103, 107):
                 raise ValueError(
                     f"{self.__class__.kernel_class.__name__} supports SM 100 (B200) and SM 103 (B300) only, but got SM {sm_version}"
                 )
@@ -3470,7 +3470,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             self.weights_evict_first_max_tokens = (
                 weights_evict_first_max_tokens if weights_evict_first else 0)
 
-            if (sm_version := get_sm_version()) not in (100, 103):
+            if (sm_version := get_sm_version()) not in (100, 103, 107):
                 raise ValueError(
                     f"{self.__class__.kernel_class.__name__} supports SM 100 (B200) and SM 103 (B300) only, but got SM {sm_version}"
                 )
@@ -4039,7 +4039,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             self.scaling_vector_size = scaling_vector_size
             self.swiglu_limit_scalar = swiglu_limit_scalar
 
-            if (sm_version := get_sm_version()) not in (100, 103):
+            if (sm_version := get_sm_version()) not in (100, 103, 107):
                 raise ValueError(
                     f"{self.__class__.kernel_class.__name__} supports SM 100 (B200) and SM 103 (B300) only, but got SM {sm_version}"
                 )
@@ -4390,7 +4390,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 if self.top_k != 1:
                     raise ValueError("Expert-count scheduling requires top_k=1")
 
-            if (sm_version := get_sm_version()) not in (100, 103):
+            if (sm_version := get_sm_version()) not in (100, 103, 107):
                 raise ValueError(
                     f"{self.__class__.kernel_class.__name__} supports SM 100 (B200) and SM 103 (B300) only, but got SM {sm_version}"
                 )

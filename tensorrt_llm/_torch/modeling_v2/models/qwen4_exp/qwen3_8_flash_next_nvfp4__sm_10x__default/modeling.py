@@ -2008,7 +2008,7 @@ def _topk_cowrite_build(core, device) -> bool:
         else (
             _tep4_layout(core)
             and device.type == "cuda"
-            and torch.cuda.get_device_capability(device) == archs.SM_103
+            and archs.served(torch.cuda.get_device_capability(device))
         )
     )
     if not serves:
@@ -2360,7 +2360,7 @@ def _tep_draft_prologue_build(core, device) -> bool:
     if not (
         core.tep_fast
         and getattr(core, "tep_draft_layer", False)
-        and torch.cuda.get_device_capability(device) == archs.SM_103
+        and archs.served(torch.cuda.get_device_capability(device))
     ):
         logger.warning(
             f"{TEP_DRAFT_PROLOGUE_ENV} is set but ignored: it serves a tep4 rank with "
@@ -2497,7 +2497,7 @@ def _tep_gqa_e4m3(core, device) -> bool:
     if (
         core.tep_fast
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == archs.SM_103
+        and archs.served(torch.cuda.get_device_capability(device))
     ):
         return True
     logger.warning(
@@ -2548,7 +2548,7 @@ def _tep_attn_inplace_build(core, device) -> bool:
     if not (
         _switch(TEP_ATTN_INPLACE_ENV, default=True)
         and core.tep_fast
-        and torch.cuda.get_device_capability(device) == archs.SM_103
+        and archs.served(torch.cuda.get_device_capability(device))
     ):
         return False
     try:
@@ -5030,7 +5030,7 @@ def _dp_decode_rank(core, device) -> bool:
         and core.dp_size in _DP_DECODE_SIZES
         and core.attn_tp_size == 1
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == archs.SM_103
+        and archs.served(torch.cuda.get_device_capability(device))
     )
 
 
@@ -6378,7 +6378,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             layout is None
             or self.mapping.world_size != world
             or list(group) != list(range(world))
-            or torch.cuda.get_device_capability() != archs.SM_103
+            or not archs.served(torch.cuda.get_device_capability())
         ):
             raise ValueError(
                 f"{DP_MOE_COMM_ENV}={_dp_moe_comm()}: the Lamport round trip is certified on a "
@@ -8582,7 +8582,7 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
         and (core.num_experts, core.topk) == (_ROUTE_FRONT_EXPERTS, _ROUTE_FRONT_TOP_K)
         and core.local_experts
         == (_ROUTE_FRONT_WINDOWS.get(core.dp_size) if dp else _ROUTE_FRONT_WINDOW)
-        and torch.cuda.get_device_capability(device) == archs.SM_103
+        and archs.served(torch.cuda.get_device_capability(device))
     ):
         return None
     # Under attention DP the group's gathered rows, at a tep4 rank its own.
@@ -8809,7 +8809,7 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
             f"rank: attention DP size {core.dp_size}, transport "
             f"{'lamport' if trip is not None else 'nccl'}"
         )
-    elif torch.cuda.get_device_capability(device) != archs.SM_103:
+    elif not archs.served(torch.cuda.get_device_capability(device)):
         why = "it serves SM103 only"
     if why:
         logger.warning(f"{DP_ROUTER_FRONT_ENV} is set but ignored: {why}")
@@ -16185,7 +16185,7 @@ TEP_STEPEDGE_ENV = "TRTLLM_QWEN4_EXP_TEP_STEPEDGE"
 
 
 def _is_sm103(device) -> bool:
-    return device.type == "cuda" and torch.cuda.get_device_capability(device) == archs.SM_103
+    return device.type == "cuda" and archs.served(torch.cuda.get_device_capability(device))
 
 
 def _host_step_forms(core, device=None) -> dict:

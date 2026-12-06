@@ -846,7 +846,7 @@ class QsaPagedSparseGqaE4m3Decode(OpWrapper):
     The selection, the K/V store and the output projection are the caller's.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec keys: requests (default 1), rows_per_request (default len(pos)), pos (a row's
     # position, or each row's), heads_q / heads_kv (default the tep4 shard: 6 on 1), gated,

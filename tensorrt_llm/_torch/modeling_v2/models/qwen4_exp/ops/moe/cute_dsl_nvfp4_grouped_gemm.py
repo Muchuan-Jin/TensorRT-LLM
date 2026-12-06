@@ -116,7 +116,7 @@ class CuteDslNvfp4GroupedGemm(OpWrapper):
     (`moe_unpermute_inplace`). Routing weights are not read here.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

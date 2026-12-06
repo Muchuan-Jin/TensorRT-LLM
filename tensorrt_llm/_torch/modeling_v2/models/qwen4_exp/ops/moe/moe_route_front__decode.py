@@ -253,7 +253,7 @@ class MoeRouteFront(OpWrapper):
     `[local_offset, local_offset + num_local)` written into `tables` (int32, at least
     `table_sizes` long; `table_views` reads them) for tile `tile`."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         _cell(48, 0, 8, "dep4 MTP-3: 3 requests a rank gathered (48 rows), window 0, tile 8"),
         _cell(96, 128, 16, "dep4 MTP-3: 6 requests a rank (96 rows), window 1, tile 16"),

@@ -2303,7 +2303,7 @@ class QsaPagedSparseGqaFp8Verify(OpWrapper):
     widening, scale, online softmax, P.V, the split-K merge and (optionally) the output gate.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

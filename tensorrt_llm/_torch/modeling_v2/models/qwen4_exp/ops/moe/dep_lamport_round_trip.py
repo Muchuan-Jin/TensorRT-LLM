@@ -846,7 +846,7 @@ class DepLamportRoundTrip(OpWrapper):
     after every add (NCCL's ring order by default). A -0.0 lane travels as +0.0. Every rank calls
     it at the same point with the same `R` (`trip.takes`)."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = tuple(
         Cell(why=why, spec=dict(world=world, hidden=2560, rows=rows, step=step))
         for world, rows, step, why in (

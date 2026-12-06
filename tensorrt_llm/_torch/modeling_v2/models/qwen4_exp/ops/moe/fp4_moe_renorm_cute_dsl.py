@@ -120,7 +120,7 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
     accumulator (the routed entry's `output2_scale_scalar`).
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

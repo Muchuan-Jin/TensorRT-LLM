@@ -612,7 +612,7 @@ class DepLamportPackGather(OpWrapper):
     Renormalize weights of those logits, `[W R, 24]` int16 in `route_front_only(ids_in=True)`'s
     form). Every rank calls it at the same point with the same `R` (`pack.takes`)."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = tuple(
         Cell(why=why, spec=dict(world=world, hidden=2560, experts=512, rows=rows, ownk=ownk))
         for world, rows, ownk, why in (

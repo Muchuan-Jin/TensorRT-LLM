@@ -1027,7 +1027,7 @@ class DepLamportRsInject(OpWrapper):
     runner's finalize of that unfinalized output (`partial` is then None). Every rank calls a
     reduce-scatter of the workspace at the same point with the same `R`."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = tuple(
         Cell(why=why, spec=dict(world=world, hidden=2560, hc=4, rows=rows, step=step, fin=fin))
         for world, rows, step, fin, why in (

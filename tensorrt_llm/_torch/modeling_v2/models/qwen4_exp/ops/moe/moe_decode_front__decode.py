@@ -182,7 +182,7 @@ class MoeDecodeFront(OpWrapper):
     of the window `[local_offset, local_offset + num_local)` written into `tables` (int32, at least
     `table_sizes` long) for tile `tile`. `stage` is the site's staging buffer (`staging_buffer`)."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         _cell(4, 0, 8, "tep4 MTP-3: 1 request (4 rows), window 0, tile 8"),
         _cell(8, 128, 8, "tep4 MTP-3: 2 requests (8 rows), window 1, tile 8"),

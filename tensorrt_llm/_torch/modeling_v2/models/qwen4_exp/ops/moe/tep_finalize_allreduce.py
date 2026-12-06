@@ -925,7 +925,7 @@ class TepFinalizeAllReduce(OpWrapper):
     its rounding. Every rank calls it at the same point with the same `rows`, `slot` (cycling 0,
     1, 2 over consecutive launches) and the same choice of the shared addend."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = tuple(
         Cell(why=why, spec=dict(world=WORLD, hidden=HIDDEN, rows=rows))
         for rows, why in (
