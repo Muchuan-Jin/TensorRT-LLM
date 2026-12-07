@@ -49,13 +49,46 @@ from .moe_decode_front import (
     _ld_v4,
     _max_u32,
     _popc,
-    _red_or_shared,
     _sel_eq,
     _sel_lt,
     _smem_addr,
     _st_b16,
     _st_shared,
     _sub,
+)
+from .moe_persistent_engine import (
+    EPI_BAR,
+    EPI_GROUPS,
+    EPI_WARP0,
+    LOG2E,
+    NUM_ACC,
+    QD,
+    THREADS,
+    TILE_M,
+    PersistentMoeEngine,
+    Release,
+    launch,
+    new_state,
+    ring_smem_bytes,
+)
+from .ptx_helpers import (
+    _add_rn,
+    _bar_sync,
+    _cp_async_16,
+    _cp_async_arrive_noinc,
+    _cp_async_commit,
+    _ex2,
+    _ld_nc_f32,
+    _ld_s32,
+    _mul_rn,
+    _policy_evict_first,
+    _policy_evict_last,
+    _rcp,
+    _scale_pack_bf16x2,
+    _st_global_b32,
+    _st_global_b32_hint,
+    s2t_copy,
+    sum_tree,
 )
 
 
@@ -154,41 +187,6 @@ def _st_shared_i32(saddr: Int32, v: Int32, *, loc=None, ip=None) -> None:
         ip=ip,
     )
 
-
-from .moe_persistent_engine import (
-    EPI_BAR,
-    EPI_GROUPS,
-    EPI_WARP0,
-    LOG2E,
-    NUM_ACC,
-    QD,
-    THREADS,
-    TILE_M,
-    PersistentMoeEngine,
-    Release,
-    launch,
-    new_state,
-    ring_smem_bytes,
-)
-from .ptx_helpers import (
-    _add_rn,
-    _bar_sync,
-    _cp_async_16,
-    _cp_async_arrive_noinc,
-    _cp_async_commit,
-    _ex2,
-    _ld_nc_f32,
-    _ld_s32,
-    _mul_rn,
-    _policy_evict_first,
-    _policy_evict_last,
-    _rcp,
-    _scale_pack_bf16x2,
-    _st_global_b32,
-    _st_global_b32_hint,
-    s2t_copy,
-    sum_tree,
-)
 
 SF_VEC = 16
 SEG_CAP = 512  # segments per call (experts x row chunks); >= 128 + m * top_k / n_max for every supported m
