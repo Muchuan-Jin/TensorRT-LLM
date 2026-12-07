@@ -465,7 +465,7 @@ def _use_cutedsl_weights(d) -> bool:
     a2a = os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_A2A", "").strip().lower()
     if a2a in ("0", "off", "false", "no"):
         return False
-    return getattr(d, "dp_size", 1) == 16 and a2a in ("", "fp4")
+    return getattr(d, "dp_size", 1) in (16, 32) and a2a in ("", "fp4")
 
 
 def _fc1_perm(rows: int, device, d) -> torch.Tensor:

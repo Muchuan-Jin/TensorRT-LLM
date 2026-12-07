@@ -45,16 +45,25 @@ _LAYOUTS = {
 #: served as well, with the dep8 transport and decode forms; a form keyed on dep8's expert window
 #: declines there as it does at any other size. Read at routing.
 DEP16_ENV = "TRTLLM_QWEN4_EXP_DEP16"
+DEP32_ENV = "TRTLLM_QWEN4_EXP_DEP32"
 
 
-def _dep16_enabled() -> bool:
-    """`DEP16_ENV`: True for 1 / true / on (case-insensitive), False unset or empty."""
-    raw = os.environ.get(DEP16_ENV, "").strip().lower()
+def _flag_enabled(env: str) -> bool:
+    """`env`: True for 1 / true / on (case-insensitive), False unset or empty."""
+    raw = os.environ.get(env, "").strip().lower()
     if raw in ("", "0", "false", "off"):
         return False
     if raw in ("1", "true", "on"):
         return True
-    raise ValueError(f"{DEP16_ENV}={raw!r}: expected 0 or 1")
+    raise ValueError(f"{env}={raw!r}: expected 0 or 1")
+
+
+def _dep16_enabled() -> bool:
+    return _flag_enabled(DEP16_ENV)
+
+
+def _dep32_enabled() -> bool:
+    return _flag_enabled(DEP32_ENV)
 
 
 def layout(mapping: Mapping) -> Optional[str]:
@@ -82,6 +91,8 @@ def layout(mapping: Mapping) -> Optional[str]:
             return "dep8"
         if dep and mapping.world_size == 16 and _dep16_enabled():
             return "dep16"
+        if dep and mapping.world_size == 32 and _dep32_enabled():
+            return "dep32"
         return None
     return _LAYOUTS.get(
         (mapping.world_size, mapping.enable_attention_dp, mapping.moe_tp_size, mapping.moe_ep_size)

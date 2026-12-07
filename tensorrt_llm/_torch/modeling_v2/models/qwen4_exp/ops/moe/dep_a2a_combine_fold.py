@@ -1769,7 +1769,9 @@ class A2aFold:
     ):
         import os as _os2k
 
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots >= 64:
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (
+            slots >= 64 or self.world > 16
+        ):
             _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", str(self.world - 1)))
             return run_2k(
                 self,

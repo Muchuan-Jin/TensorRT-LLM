@@ -1139,7 +1139,7 @@ def build(
     assert smax > 0, "no sentinel regions"
     assert int(meta[ix("SENTINEL_PAYLOAD_FORMAT")]) == int(thop.MOE_A2A_SENTINEL_FORMAT_NVFP4)
     assert int(meta[ix("SENTINEL_HIDDEN_SIZE")]) == hidden and int(meta[ix("TOP_K")]) == topk
-    assert world in (4, 8, 16) and c_disp in (1, 2)
+    assert world in (4, 8, 16, 32) and c_disp in (1, 2)
     rows = world * smax
     topk_row = 16 * ((topk + 3) // 4)
     landing = int(meta[ix("SENTINEL_LANDING_OFFSET")])

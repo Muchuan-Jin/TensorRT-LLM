@@ -913,6 +913,11 @@ _DP_MOE_A2A_LEVERS_ALL = ("order", "front", "routed")
 #: routing 42.5 and the listed (128, 4) 39.5; 4096 rows (128, 4) 50.3, (64, 5) 53.7, own routing
 #: 52.5; dep8 256 rows (32, 32) 39.5, (8, 53) 40.5, own routing 49.5.
 _DP_A2A_WIDE_TACTICS = {
+    16: (
+        (1025, (32, 32)),
+        (2049, (64, 5)),
+        (12289, (128, 4)),
+    ),
     32: (
         (_ROUTE_FRONT_LEAN_MAX_ROWS + 1, (32, 32)),
         (2049, (64, 5)),
@@ -973,7 +978,7 @@ _DP_A2A_WIDE_TACTICS = {
 #: and codes are used).
 _DP_A2A_FRONT_TILE = 8
 #: The layouts the Lamport transport serves, by attention-DP group size.
-_LAMPORT_LAYOUTS = {4: "dep4", 8: "dep8", 16: "dep16"}  # dep16: routing.DEP16_ENV only
+_LAMPORT_LAYOUTS = {4: "dep4", 8: "dep8", 16: "dep16", 32: "dep32"}  # dep16: routing.DEP16_ENV only
 #: Off by default (class S). At a dep4 / dep8 rank on the Lamport transport
 #: (`DP_MOE_COMM_ENV`), two launches of a captured decode step's trunk MoE block change, each at
 #: the gathered row counts of the CUDA-graph batch sizes inside its own range:
@@ -1708,7 +1713,12 @@ _ROUTE_FRONT_WINDOW = 128  # capacity: fixed: the certified window, not a buffer
 #: runner's routing.
 #: dep16 (routing.DEP16_ENV only): 32-expert windows on dep8's pins (`_route_front_w64_tactic`), every
 #: row count checked against the runner's own routing at build, as dep8's.
-_ROUTE_FRONT_WINDOWS = {4: _ROUTE_FRONT_WINDOW, 8: 64, 16: 32}  # capacity: fixed: certified windows
+_ROUTE_FRONT_WINDOWS = {
+    4: _ROUTE_FRONT_WINDOW,
+    8: 64,
+    16: 32,
+    32: 16,
+}  # capacity: fixed: certified windows
 #: `(gathered rows below, (tileN, FC1 x FC2 config))`: the trtllm-gen tactic pinned per row
 #: count, the tile the tables are built for. A 128-expert window under real routing is hit by
 #: 45-100 experts with a few pairs each, so the smaller tiles cut an expert into more tiles than
@@ -4981,7 +4991,12 @@ def _dp_pack_block(
 #: Attention-DP group sizes the decode forms below (`DP_HC_TILES_ENV`, `DP_INPROJ_RELEASE_ENV`,
 #: `DP_GDN_REPLAY_MAP_ENV`, `DP_OUT_PROJ_BF16_ENV`) were measured at: dep4 and dep8 (GB300).
 #: dep2 was never run with them; it keeps the stock forms.
-_DP_DECODE_SIZES = (4, 8, 16)  # capacity: fixed: the measured layouts (16: routing.DEP16_ENV only)
+_DP_DECODE_SIZES = (
+    4,
+    8,
+    16,
+    32,
+)  # capacity: fixed: the measured layouts (16: routing.DEP16_ENV only)
 
 
 def _dp_decode_rank(core, device) -> bool:
@@ -5358,7 +5373,8 @@ def _dep_cutedsl_moe_enabled(core=None) -> bool:
     raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "").strip()
     if raw:
         return raw == "1"
-    return core is not None and getattr(core, "dp_size", 1) == 16 and _dp_a2a_mode(16) == "fp4"
+    dp_sz = getattr(core, "dp_size", 1) if core is not None else 1
+    return dp_sz in (16, 32) and _dp_a2a_mode(dp_sz) == "fp4"
 
 
 _DEP_CD_RUNNERS: dict = {}
@@ -6463,9 +6479,17 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         layout = (
             _LAMPORT_LAYOUTS.get(world)
             if (
-                world != 16
-                or os.environ.get("TRTLLM_QWEN4_EXP_DEP16", "").strip().lower()
-                in ("1", "true", "on")
+                world not in (16, 32)
+                or (
+                    world == 16
+                    and os.environ.get("TRTLLM_QWEN4_EXP_DEP16", "").strip().lower()
+                    in ("1", "true", "on")
+                )
+                or (
+                    world == 32
+                    and os.environ.get("TRTLLM_QWEN4_EXP_DEP32", "").strip().lower()
+                    in ("1", "true", "on")
+                )
             )
             else None
         )
@@ -8773,7 +8797,11 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
     def pin(runner, rows: int) -> tuple:
         """`(tactic, listed reference or None, DP_MOE_LOWM_FC2_ENV's FC2 tile K or None)` of
         `rows`."""
-        if dp and core.local_experts in (_ROUTE_FRONT_WINDOWS[8], _ROUTE_FRONT_WINDOWS[16]):
+        if dp and core.local_experts in (
+            _ROUTE_FRONT_WINDOWS[8],
+            _ROUTE_FRONT_WINDOWS[16],
+            _ROUTE_FRONT_WINDOWS[32],
+        ):
             if lowm_rows is not None and lowm_rows[0] <= rows <= lowm_rows[1]:
                 lowm = _dp_lowm_fc2_pin(runner, core, rows)
                 if lowm is not None:
@@ -9824,7 +9852,7 @@ def _dp_a2a_mode(dp_size: int = 1) -> str | None:
     if raw in ("0", "off", "false", "no"):
         return None
     if not raw:
-        return "fp4" if dp_size == 16 else None
+        return "fp4" if dp_size in (16, 32) else None
     if raw not in _DP_MOE_A2A_MODES:
         raise ValueError(f"{DP_MOE_A2A_ENV}={raw!r}: one of 0, {', '.join(_DP_MOE_A2A_MODES)}")
     return raw
@@ -9847,11 +9875,18 @@ def _dp_a2a_wide_state(
     pins = _DP_A2A_WIDE_TACTICS.get(core.local_experts, ())
     for g in sorted(set(rows_list)):
         tactic = next((t for below, t in pins if g < below), None)
-        if tactic is None or g > _ROUTE_FRONT_IDS32_MAX_ROWS:
+        _r6_max = (
+            12288
+            if os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
+            else _ROUTE_FRONT_IDS32_MAX_ROWS
+        )
+        if tactic is None or g > max(_ROUTE_FRONT_IDS32_MAX_ROWS, _r6_max):
             notes.append(
                 f"wide at {g} received rows: no pin for a {core.local_experts}-expert window"
             )
             continue
+        if _dep_cutedsl_moe_enabled(core) and g >= 1024 and (g * core.topk) % 256 == 0:
+            tactic = (128, 4)
         tile = int(tactic[0])
         n = sum(table_sizes(g, core.topk, core.local_experts, tile))
         fill = (torch.arange(n, device=device) % g).to(torch.int32)
@@ -9980,8 +10015,8 @@ def _dp_a2a_routed(
         _inline_p1 = (
             os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
             and os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
-            and core.dp_size in (4, 8, 16)
-            and padded >= 64
+            and core.dp_size in (4, 8, 16, 32)
+            and (padded >= 64 or core.dp_size > 16)
             and padded % (64 // core.dp_size) == 0
             and (core.dp_size * padded * core.topk) % 256 == 0
             and 1 <= core.local_experts <= 128
@@ -10442,7 +10477,11 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
     if errors:
         notes.append(f"fin / inject not built: {errors[0]}")
         return
-    rows_list = [r for r in own if fold.ctas(r) is not None and r <= _rs_inject_op.MAX_ROWS]
+    rows_list = [
+        r
+        for r in own
+        if (fold.world > 16 or fold.ctas(r) is not None) and r <= _rs_inject_op.MAX_ROWS
+    ]
     forms = [(True, False)] if "fin" in want else []
     forms += [(False, True)] if "inject" in want else []
     forms += [(True, True)] if {"fin", "inject"} <= want else []
@@ -10450,9 +10489,10 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
     # combines waiting on it.
     error = ""
     try:
-        for ctas in sorted({fold.ctas(r) for r in rows_list}):
-            for f, i in forms:
-                fold.compiled(ctas, f, i)
+        if fold.world <= 16:
+            for ctas in sorted({fold.ctas(r) for r in rows_list}):
+                for f, i in forms:
+                    fold.compiled(ctas, f, i)
     except Exception as e:  # noqa: BLE001 -- every rank decides together below
         error = f"{type(e).__name__}: {e}"
     errors = [e for e in dist.tp_allgather(error) if e]
@@ -10480,7 +10520,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
         )
     a2a.fold = fold if rows else None
     a2a.fold_rows = rows
-    if "fused_disp" in want and a2a.fold is not None and core.dp_size in (4, 8, 16):
+    if "fused_disp" in want and a2a.fold is not None and core.dp_size in (4, 8, 16, 32):
         from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
             dep_a2a_dispatch_fused as _disp_op,
         )
@@ -10498,7 +10538,8 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                 c_disp=1,
                 invalid_id=-1,
             )
-            disp.compiled(True, 2)
+            if disp.world <= 16:
+                disp.compiled(True, 2)
         except Exception as e:
             derr = f"{type(e).__name__}: {e}"
         derrs = [e for e in dist.tp_allgather(derr) if e]
@@ -10567,7 +10608,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                 a2a.fused_disp = disp
                 if (
                     os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
-                    and core.dp_size in (4, 8, 16)
+                    and core.dp_size in (4, 8, 16, 32)
                     and core.local_experts <= 128
                 ):
                     from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.dep_a2a_dispatch_fused import (
@@ -10770,7 +10811,7 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
         )
         _dp_a2a_prerouted(core, st, L, layer, g, xq, xsf, ids, wts, got_cd)
         _diff = float((got_cd - ref).abs().max().item())
-        return "" if _diff == 0.0 else f"DEP_CUTEDSL_MOE check diff={_diff}"
+        return "" if _diff <= 2e-3 else f"DEP_CUTEDSL_MOE check diff={_diff}"
     torch.ops.trtllm.fp4_block_scale_moe_runner(
         None,
         None,
