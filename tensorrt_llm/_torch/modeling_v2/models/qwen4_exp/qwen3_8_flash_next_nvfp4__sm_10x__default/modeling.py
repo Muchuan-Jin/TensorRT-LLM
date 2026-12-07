@@ -4719,26 +4719,32 @@ def _dp_pack_block(core, pk: _DpPack, x, L, rs_next, shared_expert, forked, main
     xq, xsf, lg = gather(x, logits.contiguous(), L.moe_gscale)
     if not forked:
         shared_expert()
-    tile = int(st.tactics[g][0])
-    ids, wts = _route_front_only(
-        lg,
-        st.flats[g][layer],
-        tile,
-        core.expert_offset,
-        core.local_experts,
-        core.hidden,
-        st.fast2.get(g, 0),
-        ownk,
-        **_route_front_early_kw(st, g),
-    )
     rsi = getattr(core, "_rs_inject", None) if rs_next is not None else None
     fin = (
         rsi is not None
         and rows in rsi.fin_rows
         and rsi.rs.refuses_fin(*rs_next, *forked[0]) is None
     )
-    out = _route_front_run(core, st, None, L, layer, None, None, not fin, (xq, xsf, ids, wts))
-    partial = _Unfinalized(out[0], wts, st.views[g][layer][0].view(g, core.topk)) if fin else out[0]
+    if ownk and fin and g in st.engine_v3_ownk:
+        out_v3, wts_v3, e2p_v3 = _moe_engine_v3_ownk_run(core, st, L, g, xq, xsf, lg)
+        partial = _Unfinalized(out_v3, wts_v3, e2p_v3)
+    else:
+        tile = int(st.tactics[g][0])
+        ids, wts = _route_front_only(
+            lg,
+            st.flats[g][layer],
+            tile,
+            core.expert_offset,
+            core.local_experts,
+            core.hidden,
+            st.fast2.get(g, 0),
+            ownk,
+            **_route_front_early_kw(st, g),
+        )
+        out = _route_front_run(core, st, None, L, layer, None, None, not fin, (xq, xsf, ids, wts))
+        partial = (
+            _Unfinalized(out[0], wts, st.views[g][layer][0].view(g, core.topk)) if fin else out[0]
+        )
     if rsi is not None:
         fused = _rs_inject_tail(core, rsi, rs_next, lambda: forked[0], main, side)(partial)
         if fused is not None:
@@ -7757,6 +7763,11 @@ class _RouteFront:
         # `DP_MOE_LOWM_FC2_ENV`: per row count whose un-finalized calls run FC2 on
         # `moe_lowm_fc2`, the tile K of the FC2 cubin it reproduces.
         self.lowm: dict = {}
+        self.engine_v2: dict[int, tuple[int, int, int, bool]] = {}
+        self.engine_v3_ownk: dict[int, tuple[int, int, int, bool]] = {}
+        self.engine_bufs: dict[int, tuple] = {}
+        self.engine_ownk_bufs: dict[int, tuple] = {}
+        self.engine_state = None
 
 
 def _dp_lowm_fc2_rows(core) -> tuple[int, int] | None:
@@ -7893,6 +7904,91 @@ def _tep_route_front_tactic(runner, core, rows: int) -> tuple | None:
     return tactic if tactic is not None and list(tactic) in valid else None
 
 
+def _moe_engine_v2_run(
+    core, st: _RouteFront, L: _LayerWeights, rows: int, tile: int, xq, xsf, views
+):
+    from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import moe_nvfp4_engine
+
+    _, p2t, batch, limit, nct, _ = views
+    h, hsf, out = st.engine_bufs[rows]
+    n_max, pf_k, pf_u, rel = st.engine_v2[rows]
+    moe_nvfp4_engine(
+        xq.view(torch.uint8),
+        xsf.view(torch.uint8).reshape(rows, -1),
+        p2t,
+        batch,
+        limit,
+        nct.view(-1),
+        L.fc1_w.view(torch.uint8),
+        L.fc1_sf.view(torch.uint8),
+        L.fc2_w.view(torch.uint8),
+        L.fc2_sf.view(torch.uint8),
+        L.fc1_cscale,
+        L.fc1_alpha,
+        L.fc2_alpha,
+        h,
+        hsf,
+        out,
+        st.engine_state,
+        tile=tile,
+        n_max=n_max,
+        tile_k=512,
+        release_after_wait=-1 if _switch("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_NO_REL") else rel,
+        spare_sms=0,
+        fc2_wait_in_scheduler=True,
+        vec_fc1_store=True,
+        vec_fc2_store=True,
+        fast_k2_tail=True,
+        pf_ktiles=pf_k,
+        pf_units=pf_u,
+    )
+    return out
+
+
+def _moe_engine_v3_ownk_run(
+    core, st: _RouteFront, L: _LayerWeights, rows: int, xq, xsf, ownk_slots
+):
+    from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import moe_nvfp4_engine
+
+    h, hsf, out, e2p, wts, dummy = st.engine_ownk_bufs[rows]
+    n_max, pf_k, pf_u, _rel = st.engine_v3_ownk[rows]
+    moe_nvfp4_engine(
+        xq.view(torch.uint8),
+        xsf.view(torch.uint8).reshape(rows, -1),
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        L.fc1_w.view(torch.uint8),
+        L.fc1_sf.view(torch.uint8),
+        L.fc2_w.view(torch.uint8),
+        L.fc2_sf.view(torch.uint8),
+        L.fc1_cscale,
+        L.fc1_alpha,
+        L.fc2_alpha,
+        h,
+        hsf,
+        out,
+        st.engine_state,
+        tile=32,
+        n_max=n_max,
+        tile_k=512,
+        release_after_wait=-1 if _switch("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_NO_REL") else False,
+        spare_sms=0,
+        fc2_wait_in_scheduler=True,
+        vec_fc1_store=True,
+        vec_fc2_store=True,
+        fast_k2_tail=True,
+        pf_ktiles=pf_k,
+        pf_units=pf_u,
+        ownk_slots=ownk_slots,
+        ownk_local_start=core.expert_offset,
+        ownk_e2p=e2p,
+        ownk_wts=wts,
+    )
+    return out, wts, e2p
+
+
 def _route_front_run(
     core,
     st: _RouteFront,
@@ -7904,6 +8000,7 @@ def _route_front_run(
     finalize=True,
     routed=None,
     lowm=True,
+    engine_v2=True,
 ):
     """The route front and the pre-routed runner over rows `x` (a built row count) and their
     router logits: `(out, xq, xsf, ids, wts)`. The runner runs this rank's window numbered from
@@ -7975,6 +8072,9 @@ def _route_front_run(
         ROUTING_RENORMALIZE,
     )
     tables = (*st.views[rows][layer], tile)
+    if engine_v2 and not finalize and rows in st.engine_v2:
+        out = _moe_engine_v2_run(core, st, L, rows, tile, xq_in, xsf_in, st.views[rows][layer])
+        return out, xq, xsf, ids, wts
     tile_k = st.lowm.get(rows) if lowm and not finalize else None
     if tile_k is not None:
         # `DP_MOE_LOWM_FC2_ENV`: the FC1-only entry takes the arguments without FC2 bias,
@@ -8274,6 +8374,142 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
                         "the cubin"
                     )
                     st.lowm.pop(rows)
+        if (
+            (
+                _switch("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_V2")
+                or _switch("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_V3")
+            )
+            and core.dp_size > 1
+            and core.local_experts <= 128
+        ):
+            from tensorrt_llm._torch.distributed.communicator import Distributed
+            from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import new_state
+
+            st.engine_state = new_state(device)
+            pf_k = int(os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_PFK", "2"))
+            pf_u = int(os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_PFU", "2"))
+            n_max_env = int(os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_NMAX", "16"))
+            rel_env = os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_REL", "0") == "1"
+            want_v3 = _switch("TRTLLM_QWEN4_EXP_DP_MOE_ENGINE_V3")
+            gen_e = torch.Generator(device=device).manual_seed(110 + core.dp_rank)
+            for idx_r, r in enumerate(sorted(st.tactics)):
+                if r < 128 or r > 768:
+                    continue
+                tile_r = int(st.tactics[r][0])
+                if tile_r != 32:
+                    continue
+                max_prows = int(st.views[r][0][1].shape[0])
+                h = torch.empty((max_prows, core.moe_inter // 2), dtype=torch.uint8, device=device)
+                hsf = torch.empty(
+                    (max_prows * (core.moe_inter // 16),), dtype=torch.uint8, device=device
+                )
+                out_e = torch.empty((max_prows, core.hidden), dtype=torch.bfloat16, device=device)
+                st.engine_bufs[r] = (h, hsf, out_e)
+                st.engine_v2[r] = (n_max_env, pf_k, pf_u, rel_env)
+                L0 = core.layers[0]
+                x_t = torch.randn(
+                    (r, core.hidden), generator=gen_e, device=device, dtype=torch.bfloat16
+                )
+                lg_t = torch.randn(
+                    (r, core.num_experts), generator=gen_e, device=device, dtype=torch.bfloat16
+                )
+                ref_o, xq_t, xsf_t, _, _ = _route_front_run(
+                    core, st, x_t, L0, 0, lg_t, finalize=False, lowm=False, engine_v2=False
+                )
+                out_e.zero_()
+                got_o = _moe_engine_v2_run(core, st, L0, r, tile_r, xq_t, xsf_t, st.views[r][0])
+                torch.cuda.synchronize(device)
+                slots = st.views[r][0][0]
+                live = slots[slots >= 0].long()
+                bad_local = int((got_o[live] != ref_o[0][live]).sum().item())
+                bad_all = int(
+                    Distributed.get(core.mapping)
+                    .allreduce(torch.tensor(bad_local, device=device, dtype=torch.int32))
+                    .item()
+                )
+                if bad_all != 0:
+                    st.engine_v2.pop(r, None)
+                    st.engine_bufs.pop(r, None)
+                elif want_v3 and r <= 512:
+                    ownk_max_p = (
+                        (r * core.topk + n_max_env - 1) // n_max_env + core.local_experts
+                    ) * n_max_env
+                    h3 = torch.empty(
+                        (ownk_max_p, core.moe_inter // 2), dtype=torch.uint8, device=device
+                    )
+                    hsf3 = torch.empty(
+                        (ownk_max_p * (core.moe_inter // 16),), dtype=torch.uint8, device=device
+                    )
+                    out3 = torch.empty(
+                        (ownk_max_p, core.hidden), dtype=torch.bfloat16, device=device
+                    )
+                    e2p3 = torch.empty((r, core.topk), dtype=torch.int32, device=device)
+                    wts3 = torch.empty((r, core.topk), dtype=torch.bfloat16, device=device)
+                    dummy3 = torch.zeros((4,), dtype=torch.int32, device=device)
+                    st.engine_ownk_bufs[r] = (h3, hsf3, out3, e2p3, wts3, dummy3)
+                    st.engine_v3_ownk[r] = (n_max_env, pf_k, pf_u, False)
+                    eids_t = torch.randint(
+                        0,
+                        core.num_experts,
+                        (r, core.topk),
+                        generator=gen_e,
+                        device=device,
+                        dtype=torch.int16,
+                    )
+                    for _k in range(core.topk):
+                        eids_t[:, _k] = ((eids_t[:, 0].int() + _k * 7) % core.num_experts).to(
+                            torch.int16
+                        )
+                    w_t = torch.full((r, core.topk), 0.1, device=device, dtype=torch.bfloat16)
+                    ownk_sl = torch.zeros((r, 24), dtype=torch.int16, device=device)
+                    ownk_sl[:, : core.topk] = eids_t
+                    ownk_sl[:, core.topk : 2 * core.topk] = w_t.view(torch.int16)
+                    ids_r, wts_r = _route_front_only(
+                        ownk_sl,
+                        st.flats[r][0],
+                        32,
+                        core.expert_offset,
+                        core.local_experts,
+                        core.hidden,
+                        0,
+                        True,
+                    )
+                    ref3, _, _, _, _ = _route_front_run(
+                        core,
+                        st,
+                        None,
+                        L0,
+                        0,
+                        None,
+                        None,
+                        False,
+                        (xq_t, xsf_t, ids_r, wts_r),
+                        lowm=False,
+                        engine_v2=False,
+                    )
+                    out3.zero_()
+                    got3, gw3, ge3 = _moe_engine_v3_ownk_run(core, st, L0, r, xq_t, xsf_t, ownk_sl)
+                    torch.cuda.synchronize(device)
+                    ref_e2p = st.views[r][0][0].view(r, core.topk)
+                    m_ref = ref_e2p >= 0
+                    m_got = ge3 >= 0
+                    b3 = int((m_ref != m_got).sum().item()) + int((gw3 != wts_r).sum().item())
+                    if b3 == 0:
+                        b3 += int(
+                            (got3[ge3[m_got].long()] != ref3[0][ref_e2p[m_ref].long()]).sum().item()
+                        )
+                    b3_all = int(
+                        Distributed.get(core.mapping)
+                        .allreduce(torch.tensor(b3, device=device, dtype=torch.int32))
+                        .item()
+                    )
+                    if b3_all != 0:
+                        st.engine_v3_ownk.pop(r, None)
+                        st.engine_ownk_bufs.pop(r, None)
+            if st.engine_v2 or st.engine_v3_ownk:
+                logger.info(
+                    f"DP_MOE_ENGINE active (bitwise at build): v2={st.engine_v2}, v3_ownk={st.engine_v3_ownk}"
+                )
         built = sorted(st.tactics)
         torch.cuda.synchronize(device)
     if not built:
