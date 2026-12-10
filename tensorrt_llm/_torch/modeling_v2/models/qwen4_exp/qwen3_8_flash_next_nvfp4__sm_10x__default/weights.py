@@ -454,8 +454,42 @@ def _group_interleave_perm(rows: int, group: int, device) -> torch.Tensor:
     return idx.transpose(0, 1).reshape(-1)
 
 
+#: The layout argument of the second, CuteDSL-layout expert copy (`fc*_cd`).
+_CUTEDSL_LAYOUT = SimpleNamespace(trunk_moe_backend="CUTEDSL")
+
+#: The layout argument of the draft experts' NVFP4 copy: the draft MoE runs it on trtllm-gen
+#: whatever the trunk's routed backend is.
+_TRTLLM_GEN_LAYOUT = SimpleNamespace(trunk_moe_backend="TRTLLM")
+
+CTX_CUTEDSL_RUBIN_ENV = "TRTLLM_QWEN4_EXP_CTX_CUTEDSL_RUBIN"
+
+
 def _dep_cutedsl_rubin_on() -> bool:
     return os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_RUBIN", "0").strip().lower() in ("1", "fc12")
+
+
+def _ctx_cutedsl_rubin_mode() -> str:
+    """Canonical strict parser shared by weights.py and modeling.py for TP1 CUTEDSL Rubin MoE.
+
+    - Unset or empty string: inherits `"fc1"` when `TRTLLM_QWEN4_EXP_DEP_CUTEDSL_RUBIN` is on, else `""`.
+    - Explicit `"0"`, `"off"`, `"false"`, `"no"`: opts TP1 CTX out (`""`) even if DEP Rubin is set globally.
+    - `"1"` or `"fc1"`: Rubin FC1 + SM100 FC2 + moe_unpermute_inplace (bitwise exact).
+    - `"2op"`: Rubin FC1 + Rubin FC2 finalize_inplace (atomic BF16 scatter-add; requires GSM8K gate).
+    - Any other token: raises ValueError immediately.
+    """
+    raw = os.environ.get(CTX_CUTEDSL_RUBIN_ENV)
+    if raw is None or raw.strip() == "":
+        return "fc1" if _dep_cutedsl_rubin_on() else ""
+    v = raw.strip().lower()
+    if v in ("0", "off", "false", "no"):
+        return ""
+    if v in ("1", "fc1"):
+        return "fc1"
+    if v == "2op":
+        return "2op"
+    raise ValueError(
+        f"{CTX_CUTEDSL_RUBIN_ENV}={raw!r}: expected 0/off/false/no, 1/fc1, or 2op"
+    )
 
 
 def _dep_cutedsl_any_on() -> bool:
@@ -465,14 +499,22 @@ def _dep_cutedsl_any_on() -> bool:
 def _fc1_perm(rows: int, device, d) -> torch.Tensor:
     """The FC1 row gather of the trunk's routed backend. trtllm-gen: interleave then
     32-row block shuffle, composed into one gather. CuteDSL: 64-row [up, gate] on SM103,
-    16-row [gate, up] on SM107 Rubin (`TRTLLM_QWEN4_EXP_DEP_CUTEDSL_RUBIN`)."""
-    if _dep_cutedsl_rubin_on():
-        half = rows // 2
-        ng = half // 16
-        gate_idx = (half + torch.arange(half, device=device)).view(ng, 16)
-        up_idx = torch.arange(half, device=device).view(ng, 16)
-        return torch.cat([gate_idx, up_idx], dim=1).reshape(-1)
-    if d.trunk_moe_backend == "CUTEDSL" or os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1":
+    16-row [gate, up] on SM107 Rubin (`TRTLLM_QWEN4_EXP_CTX_CUTEDSL_RUBIN` for TP1 CUTEDSL
+    or `TRTLLM_QWEN4_EXP_DEP_CUTEDSL_RUBIN` for DEP)."""
+    is_sentinel = d is _TRTLLM_GEN_LAYOUT or d is _CUTEDSL_LAYOUT
+    is_dep = (not is_sentinel) and (getattr(d, "local_experts", 0) < getattr(d, "num_experts", 0))
+    if not is_sentinel:
+        ctx_rubin = bool(_ctx_cutedsl_rubin_mode()) and d.trunk_moe_backend == "CUTEDSL"
+        dep_rubin = _dep_cutedsl_rubin_on() and is_dep and d.trunk_moe_backend != "CUTEDSL"
+        if ctx_rubin or dep_rubin:
+            half = rows // 2
+            ng = half // 16
+            gate_idx = (half + torch.arange(half, device=device)).view(ng, 16)
+            up_idx = torch.arange(half, device=device).view(ng, 16)
+            return torch.cat([gate_idx, up_idx], dim=1).reshape(-1)
+    if d.trunk_moe_backend == "CUTEDSL" or (
+        is_dep and os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1"
+    ):
         return _group_interleave_perm(rows, _CUTEDSL_GATE_UP_GROUP, device)
     return _interleave_perm(rows, device)[_block32_perm(rows, device)]
 
@@ -534,7 +576,8 @@ def _expert_fc1_s(t: tuple[torch.Tensor, ...], d) -> torch.Tensor:
 def _expert_fc2_w(t: torch.Tensor, d) -> torch.Tensor:
     """`down_proj` packed nibbles -> one expert's FC2 operand (no interleave): the
     32-row block shuffle on trtllm-gen, checkpoint row order on CuteDSL."""
-    if d.trunk_moe_backend == "CUTEDSL" or _dep_cutedsl_any_on():
+    is_dep = (d is not _TRTLLM_GEN_LAYOUT) and (getattr(d, "local_experts", 0) < getattr(d, "num_experts", 0))
+    if d.trunk_moe_backend == "CUTEDSL" or (is_dep and _dep_cutedsl_any_on()):
         return t.contiguous()
     return torch.index_select(t, 0, _block32_perm(t.shape[0], t.device)).contiguous()
 
@@ -544,7 +587,8 @@ def _expert_fc2_s(t: torch.Tensor, d) -> torch.Tensor:
     order, then the swizzle."""
     s = t.view(torch.uint8)
     rows, cols = s.shape
-    if d.trunk_moe_backend != "CUTEDSL" and not _dep_cutedsl_any_on():
+    is_dep = (d is not _TRTLLM_GEN_LAYOUT) and (getattr(d, "local_experts", 0) < getattr(d, "num_experts", 0))
+    if d.trunk_moe_backend != "CUTEDSL" and not (is_dep and _dep_cutedsl_any_on()):
         s = torch.index_select(s, 0, _block32_perm(rows, s.device))
     return _swizzle(s).reshape(rows, cols)
 
@@ -609,8 +653,6 @@ def _fc2_cut(unit: int) -> Callable:
     return cut
 
 
-#: The layout argument of the second, CuteDSL-layout expert copy (`fc*_cd`).
-_CUTEDSL_LAYOUT = SimpleNamespace(trunk_moe_backend="CUTEDSL")
 
 
 def _expert_fc1_w_cd(t: tuple[torch.Tensor, ...], d) -> torch.Tensor:
@@ -656,9 +698,6 @@ def _mtp_fc2_s(t: torch.Tensor, d) -> torch.Tensor:
     return t.to(torch.float32).contiguous()
 
 
-#: The layout argument of the draft experts' NVFP4 copy: the draft MoE runs it on trtllm-gen
-#: whatever the trunk's routed backend is.
-_TRTLLM_GEN_LAYOUT = SimpleNamespace(trunk_moe_backend="TRTLLM")
 
 #: `448 * 6`: an NVFP4 global scale is this over the tensor's amax (modelopt's recipe).
 NVFP4_AMAX_TO_GLOBAL = 448.0 * 6.0
@@ -836,7 +875,8 @@ def _experts(prefix, *suffixes, window):
     def build(d, i):
         start, count = window(d)
         base = prefix(i)
-        e544 = _eplb544() if (i is not None and window in (_trunk_window, _routing_space)) else None
+        use_e544 = getattr(d, "physical_experts", d.num_experts) != d.num_experts
+        e544 = _eplb544() if (use_e544 and i is not None and window in (_trunk_window, _routing_space)) else None
         perms = e544["slot_to_logical"] if e544 is not None else (_eplb_perm() if (i is not None and window in (_trunk_window, _routing_space)) else None)
         perm_i = perms[i] if (perms is not None and i < len(perms)) else None
         out = []
@@ -1594,7 +1634,7 @@ class Qwen4ExpDefaultWeights:
         checkpoint, so a key that belongs to a real weight can never land here."""
         out = set()
         start, count = _trunk_window(d)
-        _e544_u = _eplb544()
+        _e544_u = _eplb544() if getattr(d, "physical_experts", d.num_experts) != d.num_experts else None
         perms = _e544_u["slot_to_logical"] if _e544_u is not None else _eplb_perm()
         for i in range(d.num_layers):
             owned = set(perms[i][start : start + count]) if (perms is not None and i < len(perms)) else None
@@ -1716,7 +1756,8 @@ class Qwen4ExpDefaultWeights:
             for ckpt_key, index, cut, transform in sources:
                 fill(core.w[param_key], ckpt_key, index, cut, transform)
             if param_key.startswith("l") and param_key.endswith("_router") and param_key[1:-7].isdigit():
-                _perms_r = None if _eplb544() is not None else _eplb_perm()
+                _e544_active = getattr(d, "physical_experts", d.num_experts) != d.num_experts and _eplb544() is not None
+                _perms_r = None if _e544_active else _eplb_perm()
                 if _perms_r is not None:
                     _li = int(param_key[1:-7])
                     if _li < len(_perms_r):

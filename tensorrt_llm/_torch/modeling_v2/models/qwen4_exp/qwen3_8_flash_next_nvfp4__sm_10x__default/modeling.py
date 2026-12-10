@@ -1424,6 +1424,28 @@ _ROWTILE_MIN_ROWS = 2048  # capacity: fixed: a dispatch threshold, not a buffer 
 # Over an fp8 pool the launch reads its requests' pages widened into a bf16 scratch; a launch
 # whose scratch would pass this many bytes stays on the per-row kernel.
 _FP8_ROWTILE_MAX_SCRATCH = 1 << 30  # capacity: fixed: bounds a per-call scratch allocation
+FP8_ROWTILE_MAX_SCRATCH_MB_ENV = "TRTLLM_QWEN4_EXP_FP8_ROWTILE_MAX_SCRATCH_MB"
+_FP8_ROWTILE_MAX_SCRATCH_CAP_MB = 4096  # hard cap: keeps k_cache.numel() <= 2^30 < 2^31 & guards HBM4 headroom
+_FP8_SCRATCH_LAST_RETRIES = -1
+_FP8_SCRATCH_PEAK_MB_BUCKET = -1
+_FP8_SCRATCH_CALL_COUNT = 0
+
+
+def _fp8_rowtile_max_scratch() -> int:
+    raw = os.environ.get(FP8_ROWTILE_MAX_SCRATCH_MB_ENV, "").strip()
+    if not raw or raw == "0":
+        return _FP8_ROWTILE_MAX_SCRATCH
+    try:
+        mb = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{FP8_ROWTILE_MAX_SCRATCH_MB_ENV}={raw!r}: expected integer MiB in [64, {_FP8_ROWTILE_MAX_SCRATCH_CAP_MB}]"
+        ) from exc
+    if not (64 <= mb <= _FP8_ROWTILE_MAX_SCRATCH_CAP_MB):
+        raise ValueError(
+            f"{FP8_ROWTILE_MAX_SCRATCH_MB_ENV}={raw!r}: expected MiB in [64, {_FP8_ROWTILE_MAX_SCRATCH_CAP_MB}]"
+        )
+    return mb << 20
 # A step past `_ROWTILE_MIN_ROWS` context rows whose fp8 scratch is cut into groups
 # (`_fp8_context_groups`) runs a group of at least this many rows on the row-tile pass. GB300,
 # 24 q / 2 kv heads, 200k-token histories: the widen and the pass take 0.55-0.64 ms a group
@@ -5467,6 +5489,10 @@ def _dep_cutedsl_rubin_mode() -> str:
     return v if v in ("1", "fc12") else ""
 
 
+CTX_CUTEDSL_RUBIN_ENV = _weights.CTX_CUTEDSL_RUBIN_ENV
+_ctx_cutedsl_rubin_mode = _weights._ctx_cutedsl_rubin_mode
+
+
 def _dep_cutedsl_moe_enabled() -> bool:
     return os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1" or bool(_dep_cutedsl_rubin_mode())
 
@@ -5909,6 +5935,14 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             f"sm_{''.join(map(str, torch.cuda.get_device_capability()))}; "
             "use moe_config.backend=TRTLLM"
         )
+        # Eager P3-A fail-fast validation (before ~60s weight loading).
+        _fp8_rowtile_max_scratch()
+        _ctx_rmode = _ctx_cutedsl_rubin_mode()
+        if _ctx_rmode and self.trunk_moe_backend == "CUTEDSL":
+            _cap = torch.cuda.get_device_capability()
+            assert _cap == (10, 7), (
+                f"{CTX_CUTEDSL_RUBIN_ENV}={_ctx_rmode!r} requires sm_107 (Rubin VR200), got sm_{_cap[0]}{_cap[1]}"
+            )
         # At one rank the CuteDSL-layout copy of the experts for prefill-sized launches
         # (`_moe_prefill_copy`, whose switch is read on every GPU); `weights.py` declares it.
         prefill_copy = _moe_prefill_copy(
@@ -5989,6 +6023,14 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.local_experts = d.local_experts
         self.expert_offset = d.expert_offset
         self.num_experts_phys = getattr(d, "physical_experts", self.num_experts)
+        assert self.trunk_moe_backend != "CUTEDSL" or (
+            self.num_experts_phys == self.num_experts
+            and not os.environ.get("TRTLLM_QWEN4_EXP_EPLB544_JSON", "").strip()
+        ), (
+            f"moe_config.backend=CUTEDSL does not support EPLB544 (num_experts_phys={self.num_experts_phys}, "
+            f"num_experts={self.num_experts}, TRTLLM_QWEN4_EXP_EPLB544_JSON={os.environ.get('TRTLLM_QWEN4_EXP_EPLB544_JSON')!r}); "
+            "unset TRTLLM_QWEN4_EXP_EPLB544_JSON on TP1 CUTEDSL workers"
+        )
         self._eplb544_luts = None
         self._eplb544_reps = None
         self._eplb544_slots = None
@@ -9692,6 +9734,9 @@ def _cute_dsl_routed(core, L, logits, xq, xsf, routed_out) -> torch.Tensor:
     unpermuted NVFP4 activation `xq` / `xsf` (linear scales) with SwiGLU and the requantize to
     the layer's one FC2 input scale fused, FC2, and the routing-weighted unpermute in a fixed
     slot order, which writes every row of `routed_out` `[T, hidden]` and returns it."""
+    assert getattr(core, "num_experts_phys", core.num_experts) == core.num_experts, (
+        "TP1 CUTEDSL MoE does not support physical expert expansion (EPLB544)"
+    )
     # fp32 weights: the dtype the unpermute scales by.
     topk_ids, topk_w = renorm_moe_routing_op(logits, topk=core.topk, output_dtype=torch.float32)
     # The sort pads each expert's (token, expert) pairs to whole tiles and emits the tile
@@ -9705,25 +9750,77 @@ def _cute_dsl_routed(core, L, logits, xq, xsf, routed_out) -> torch.Tensor:
         local_num_experts=core.num_experts,
         tile_tokens_dim=_CUTEDSL_TILE_SIZE,
     )
-    h, h_sf = cute_dsl_nvfp4_gather_grouped_gemm_act_fusion(
-        input=xq.view(torch.float4_e2m1fn_x2),
-        weight=L.fc1_w,
-        input_scale=xsf.view(torch.uint8).view(xq.shape[0], core.hidden // _SF_VEC),
-        weight_scale=L.fc1_s,
-        alpha=L.alpha1,
-        tile_idx_to_group_idx=tile_expert,
-        tile_idx_to_mn_limit=tile_limit,
-        permuted_idx_to_expanded_idx=permuted_to_expanded,
-        num_non_exiting_tiles=live_tiles,
-        global_sf=L.global_sf,
-        num_experts=core.num_experts,
-        top_k=core.topk,
-        num_local_experts=core.num_experts,
-        local_expert_offset=0,
-        tile_size=_CUTEDSL_TILE_SIZE,
-        scaling_vector_size=_SF_VEC,
-        activation_type=int(ActivationType.Swiglu),
-    )
+    rmode = _ctx_cutedsl_rubin_mode()
+    if rmode:
+        p2e = permuted_to_expanded[: tile_expert.shape[0] * _CUTEDSL_TILE_SIZE]
+        h, h_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin(
+            input=xq.view(torch.float4_e2m1fn_x2),
+            weight=L.fc1_w.view(torch.float4_e2m1fn_x2),
+            input_scale=xsf.view(torch.uint8).view(xq.shape[0], core.hidden // _SF_VEC),
+            weight_scale=L.fc1_s.view(torch.uint8),
+            alpha=L.alpha1,
+            tile_idx_to_group_idx=tile_expert,
+            tile_idx_to_mn_limit=tile_limit,
+            permuted_idx_to_expanded_idx=p2e,
+            num_non_exiting_tiles=live_tiles,
+            global_sf=L.global_sf,
+            num_experts=core.num_experts,
+            top_k=core.topk,
+            num_local_experts=core.num_experts,
+            local_expert_offset=0,
+            tile_size=_CUTEDSL_TILE_SIZE,
+            output_tensor=None,
+            output_sf_tensor=None,
+            scaling_vector_size=_SF_VEC,
+            activation_type=int(ActivationType.Swiglu),
+        )
+        if not torch.cuda.is_current_stream_capturing():
+            _ctx_form(f"moe cutedsl rubin {rmode}", xq.shape[0])
+        h = h.view(torch.float4_e2m1fn_x2)
+        h_sf = h_sf.view(torch.uint8).reshape(-1)
+        if rmode == "2op":
+            routed_out.zero_()
+            torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_rubin(
+                input=h.view(torch.float4_e2m1fn_x2),
+                weight=L.fc2_w.view(torch.float4_e2m1fn_x2),
+                input_scale=h_sf.view(torch.uint8),
+                weight_scale=L.fc2_s.view(torch.uint8),
+                alpha=L.alpha2,
+                output=routed_out,
+                tile_idx_to_group_idx=tile_expert,
+                tile_idx_to_mn_limit=tile_limit,
+                permuted_idx_to_expanded_idx=p2e,
+                num_non_exiting_tiles=live_tiles,
+                token_final_scales=topk_w,
+                num_experts=core.num_experts,
+                top_k=core.topk,
+                num_local_experts=core.num_experts,
+                local_expert_offset=0,
+                tile_size=_CUTEDSL_TILE_SIZE,
+                output_dtype=torch.bfloat16,
+                scaling_vector_size=_SF_VEC,
+            )
+            return routed_out
+    else:
+        h, h_sf = cute_dsl_nvfp4_gather_grouped_gemm_act_fusion(
+            input=xq.view(torch.float4_e2m1fn_x2),
+            weight=L.fc1_w,
+            input_scale=xsf.view(torch.uint8).view(xq.shape[0], core.hidden // _SF_VEC),
+            weight_scale=L.fc1_s,
+            alpha=L.alpha1,
+            tile_idx_to_group_idx=tile_expert,
+            tile_idx_to_mn_limit=tile_limit,
+            permuted_idx_to_expanded_idx=permuted_to_expanded,
+            num_non_exiting_tiles=live_tiles,
+            global_sf=L.global_sf,
+            num_experts=core.num_experts,
+            top_k=core.topk,
+            num_local_experts=core.num_experts,
+            local_expert_offset=0,
+            tile_size=_CUTEDSL_TILE_SIZE,
+            scaling_vector_size=_SF_VEC,
+            activation_type=int(ActivationType.Swiglu),
+        )
     # FC2 writes one bf16 row per permuted row.
     y = cute_dsl_nvfp4_grouped_gemm(
         input=h,
@@ -11528,7 +11625,7 @@ def _fp8_context_groups(core, md, tpb: int, fp8_pages: int) -> list | None:
     one launch fits. Without it a step over more history than the scratch holds (three long
     requests in one batch) falls back to the per-row kernel for every row."""
     page_bytes = 2 * core.heads_kv * tpb * core.head_dim * 2  # K and V, bf16
-    max_pages = max(1, _FP8_ROWTILE_MAX_SCRATCH // page_bytes)
+    max_pages = max(1, _fp8_rowtile_max_scratch() // page_bytes)
     if fp8_pages <= max_pages or md.num_contexts < 2:
         return None
     num_contexts = md.num_contexts
@@ -11562,10 +11659,38 @@ def _sparse_gqa_rowtile(
         if fp8_pages is None:
             fp8_pages = int(counts.sum())
         # K and V pages, bf16.
-        if fp8_pages * kv.k[0].numel() * 4 > _FP8_ROWTILE_MAX_SCRATCH:
+        max_scratch = _fp8_rowtile_max_scratch()
+        scratch_bytes = fp8_pages * kv.k[0].numel() * 4
+        if scratch_bytes > max_scratch:
             return None
         k_cache = torch.empty([fp8_pages, *kv.k.shape[1:]], dtype=q.dtype, device=q.device)
         v_cache = torch.empty_like(k_cache)
+        if max_scratch != _FP8_ROWTILE_MAX_SCRATCH and not torch.cuda.is_current_stream_capturing():
+            global _FP8_SCRATCH_LAST_RETRIES, _FP8_SCRATCH_PEAK_MB_BUCKET, _FP8_SCRATCH_CALL_COUNT
+            _ctx_form(f"fp8 rowtile scratch {max_scratch >> 20}MiB", q.shape[0])
+            _FP8_SCRATCH_CALL_COUNT += 1
+            mb_bucket = (scratch_bytes >> 20) // 512
+            if (
+                _FP8_SCRATCH_LAST_RETRIES < 0
+                or mb_bucket > _FP8_SCRATCH_PEAK_MB_BUCKET
+                or (_FP8_SCRATCH_CALL_COUNT & 255) == 0
+            ):
+                st = torch.cuda.memory_stats(q.device)
+                retries = int(st.get("num_alloc_retries", 0))
+                if (
+                    _FP8_SCRATCH_LAST_RETRIES < 0
+                    or retries > _FP8_SCRATCH_LAST_RETRIES
+                    or mb_bucket > _FP8_SCRATCH_PEAK_MB_BUCKET
+                ):
+                    _FP8_SCRATCH_LAST_RETRIES = retries
+                    _FP8_SCRATCH_PEAK_MB_BUCKET = max(_FP8_SCRATCH_PEAK_MB_BUCKET, mb_bucket)
+                    res_peak_gib = st.get("reserved_bytes.all.peak", 0) / (1024**3)
+                    alloc_peak_gib = st.get("allocated_bytes.all.peak", 0) / (1024**3)
+                    logger.info(
+                        f"[P3-A fp8_scratch] cap={max_scratch >> 20}MiB step_scratch={scratch_bytes >> 20}MiB "
+                        f"fp8_pages={fp8_pages} num_alloc_retries={retries} "
+                        f"reserved_peak={res_peak_gib:.2f}GiB allocated_peak={alloc_peak_gib:.2f}GiB"
+                    )
         table = torch.full_like(block_table, -1)
         qsa_fp8_pages_to_bf16(
             kv.k,
