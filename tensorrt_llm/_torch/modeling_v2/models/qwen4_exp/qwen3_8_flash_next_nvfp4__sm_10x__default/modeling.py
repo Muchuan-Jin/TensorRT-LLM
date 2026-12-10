@@ -5057,7 +5057,8 @@ def _dp_pack_block(core, pk: _DpPack, x, L, rs_next, shared_expert, forked, main
             shared_expert()
         ids, wts = renorm_moe_routing_op(lg, topk=core.topk, output_dtype=torch.bfloat16)
         partial = torch.empty((g, core.hidden), dtype=torch.bfloat16, device=x.device)
-        _dep_cd_exec_ids(core, L, xq, xsf, ids.to(torch.int32), wts, partial, tile=128, already_phys=True)
+        _li_pk = next((idx_l for idx_l, Ly in enumerate(core._decode._layers) if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()), 0)
+        _dep_cd_exec_ids(core, L, xq, xsf, ids.to(torch.int32), wts, partial, tile=128, layer_idx=_li_pk, already_phys=False)
         rsi = getattr(core, "_rs_inject", None) if rs_next is not None else None
         if rsi is not None:
             fused = _rs_inject_tail(core, rsi, rs_next, lambda: forked[0], main, side)(partial)
@@ -5493,8 +5494,16 @@ CTX_CUTEDSL_RUBIN_ENV = _weights.CTX_CUTEDSL_RUBIN_ENV
 _ctx_cutedsl_rubin_mode = _weights._ctx_cutedsl_rubin_mode
 
 
-def _dep_cutedsl_moe_enabled() -> bool:
-    return os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1" or bool(_dep_cutedsl_rubin_mode())
+def _dep_cutedsl_moe_enabled(core=None) -> bool:
+    if not (os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1" or bool(_dep_cutedsl_rubin_mode())):
+        return False
+    if core is None:
+        return True
+    return (
+        getattr(core, "dp_size", 1) > 1
+        and getattr(core, "local_experts", 0) < getattr(core, "num_experts", 0)
+        and getattr(core, "trunk_moe_backend", "TRTLLM") != "CUTEDSL"
+    )
 
 
 _DEP_CD_RUNNERS: dict = {}
@@ -6207,7 +6216,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # experts themselves on the CuteDSL backend.
         self._moe_scalars_cd = (
             [_moe_layer_scalars_cd(w, i, self.expert_offset, self.local_experts) for i in range(self.num_layers)]
-            if self.moe_prefill_copy or self.trunk_moe_backend == "CUTEDSL" or _dep_cutedsl_moe_enabled()
+            if self.moe_prefill_copy or self.trunk_moe_backend == "CUTEDSL" or _dep_cutedsl_moe_enabled(self)
             else None
         )
         _e544_p = os.environ.get("TRTLLM_QWEN4_EXP_EPLB544_JSON", "").strip()
@@ -7232,7 +7241,7 @@ def _layer_views(core: Qwen4ExpDefaultModelingV2) -> list[_LayerWeights]:
             )
         scalars = core._moe_scalars[i]
         cute_dsl: dict = {}
-        if getattr(core, "trunk_moe_backend", "TRTLLM") == "CUTEDSL" or _dep_cutedsl_moe_enabled():
+        if getattr(core, "trunk_moe_backend", "TRTLLM") == "CUTEDSL" or _dep_cutedsl_moe_enabled(core):
             scalars_cd = core._moe_scalars_cd[i]
             cute_dsl = dict(
                 alpha1=scalars_cd["alpha1"],
@@ -8780,7 +8789,7 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
     fails keeps the runner's routing (one warning); any other failed check leaves the whole
     switch off, with one warning."""
     dp = core.dp_size > 1
-    if dp and not _switch(DP_ROUTE_FRONT_ENV, default=True):
+    if dp and (not _switch(DP_ROUTE_FRONT_ENV, default=True) or _dep_cutedsl_moe_enabled(core)):
         return None
     if not (
         (dp or core.tep_fast)
@@ -9698,7 +9707,7 @@ def _routed_experts(core, x, L: _LayerWeights, fp4=None, router_mm=cublas_mm) ->
             xq, xsf = fp4_quantize(chunk, L.moe_gscale, _SF_VEC, False, False)
         else:
             xq, xsf = fp4[0][lo:hi], fp4[1][lo * sf_cols : hi * sf_cols]
-        if _dep_cutedsl_moe_enabled():
+        if _dep_cutedsl_moe_enabled(core):
             _rids, _rwts = renorm_moe_routing_op(logits, topk=core.topk, output_dtype=torch.bfloat16)
             _out_c = torch.zeros((hi - lo, core.hidden), dtype=torch.bfloat16, device=xq.device)
             _li_re = next((idx_l for idx_l, Ly in enumerate(core._decode._layers) if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()), 0)
@@ -9936,7 +9945,7 @@ def _dp_a2a_wide_state(
         if tactic is None or g > _ROUTE_FRONT_IDS32_MAX_ROWS:
             notes.append(f"wide at {g} received rows: no pin for a {core.local_experts}-expert window")
             continue
-        if _dep_cutedsl_moe_enabled() and int(tactic[0]) < 128:
+        if _dep_cutedsl_moe_enabled(core) and int(tactic[0]) < 128:
             tactic = (128, 4)
         tile = int(tactic[0])
         n = sum(table_sizes(g, core.topk, core.local_experts, tile))
@@ -10206,7 +10215,7 @@ def _dp_a2a_routed(
             core, fold, forms, padded, rows, out, None, site, operands, pre
         )
         return _dp_a2a_combine(comm, out, rows, pad_rows)
-    if _dep_cutedsl_moe_enabled():
+    if _dep_cutedsl_moe_enabled(core):
         _li_fb = next((idx_l for idx_l, Ly in enumerate(core._decode._layers) if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()), 0)
         _dep_cd_exec_ids(core, L, rq.contiguous(), rsf.contiguous(), got_ids.contiguous(), got_w.to(torch.bfloat16), out, layer_idx=_li_fb, already_phys=True)
     else:
@@ -10314,7 +10323,7 @@ def _dp_a2a_prerouted(core, st, L: _LayerWeights, layer: int, g: int, xq, xsf, i
     finalized, `_Unfinalized` (its permuted FC2 rows, `wts`, the slot -> row table) returned."""
     tactic = st.tactics[g]
     tile = int(tactic[0])
-    if _dep_cutedsl_moe_enabled():
+    if _dep_cutedsl_moe_enabled(core):
         v = st.views[g][layer]
         return _dep_cd_exec_tables(core, L, xq, xsf, v[2], v[3], v[1], v[0], v[4], wts, out, tile=tile)
     head = (
@@ -10704,7 +10713,7 @@ def _dp_a2a_routed_front(core, a2a: _DpA2a, L: _LayerWeights, padded: int, rq, r
     ):
         return None if out is None else False
     _tile_g = int(st.tactics[g][0])
-    _use_cd_g = _dep_cutedsl_moe_enabled() and _tile_g in (128, 256) and (g * core.topk) % 256 == 0
+    _use_cd_g = _dep_cutedsl_moe_enabled(core) and _tile_g in (128, 256) and (g * core.topk) % 256 == 0
     if (
         (
             _use_cd_g
@@ -10767,7 +10776,7 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
     xsf = xsf.view(torch.uint8).reshape(g, -1)
     ref = torch.zeros([g, core.hidden], dtype=torch.bfloat16, device=device)
     _tile_chk = int(st.tactics[g][0])
-    if _dep_cutedsl_moe_enabled():
+    if _dep_cutedsl_moe_enabled(core):
         if _tile_chk not in (128, 256) or (g * core.topk) % 256 != 0 or core.local_experts > 64:
             return f"DEP_CUTEDSL_MOE skips routed at g={g} tile={_tile_chk} nl={core.local_experts} (falls back to CuteDSL exec_ids)"
         from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import route6144_ids32_fast
@@ -10912,7 +10921,7 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
             try:
                 _tile_b = int(st.tactics[g][0])
                 _use_r6_direct = (
-                    _dep_cutedsl_moe_enabled()
+                    _dep_cutedsl_moe_enabled(core)
                     and _tile_b in (128, 256)
                     and (g * core.topk) % 256 == 0
                     and core.local_experts in (32, 34, 36, 38, 64)

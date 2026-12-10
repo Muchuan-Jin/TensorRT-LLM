@@ -502,7 +502,7 @@ def _fc1_perm(rows: int, device, d) -> torch.Tensor:
     16-row [gate, up] on SM107 Rubin (`TRTLLM_QWEN4_EXP_CTX_CUTEDSL_RUBIN` for TP1 CUTEDSL
     or `TRTLLM_QWEN4_EXP_DEP_CUTEDSL_RUBIN` for DEP)."""
     is_sentinel = d is _TRTLLM_GEN_LAYOUT or d is _CUTEDSL_LAYOUT
-    is_dep = (not is_sentinel) and (getattr(d, "local_experts", 0) < getattr(d, "num_experts", 0))
+    is_dep = (not is_sentinel) and bool(getattr(d, "is_dep", False))
     if not is_sentinel:
         ctx_rubin = bool(_ctx_cutedsl_rubin_mode()) and d.trunk_moe_backend == "CUTEDSL"
         dep_rubin = _dep_cutedsl_rubin_on() and is_dep and d.trunk_moe_backend != "CUTEDSL"
@@ -576,7 +576,7 @@ def _expert_fc1_s(t: tuple[torch.Tensor, ...], d) -> torch.Tensor:
 def _expert_fc2_w(t: torch.Tensor, d) -> torch.Tensor:
     """`down_proj` packed nibbles -> one expert's FC2 operand (no interleave): the
     32-row block shuffle on trtllm-gen, checkpoint row order on CuteDSL."""
-    is_dep = (d is not _TRTLLM_GEN_LAYOUT) and (getattr(d, "local_experts", 0) < getattr(d, "num_experts", 0))
+    is_dep = (d is not _TRTLLM_GEN_LAYOUT) and bool(getattr(d, "is_dep", False))
     if d.trunk_moe_backend == "CUTEDSL" or (is_dep and _dep_cutedsl_any_on()):
         return t.contiguous()
     return torch.index_select(t, 0, _block32_perm(t.shape[0], t.device)).contiguous()
@@ -587,7 +587,7 @@ def _expert_fc2_s(t: torch.Tensor, d) -> torch.Tensor:
     order, then the swizzle."""
     s = t.view(torch.uint8)
     rows, cols = s.shape
-    is_dep = (d is not _TRTLLM_GEN_LAYOUT) and (getattr(d, "local_experts", 0) < getattr(d, "num_experts", 0))
+    is_dep = (d is not _TRTLLM_GEN_LAYOUT) and bool(getattr(d, "is_dep", False))
     if d.trunk_moe_backend != "CUTEDSL" and not (is_dep and _dep_cutedsl_any_on()):
         s = torch.index_select(s, 0, _block32_perm(rows, s.device))
     return _swizzle(s).reshape(rows, cols)
@@ -1911,6 +1911,7 @@ def rank_dims(
         # --- MoE ---
         num_experts=num_experts,
         physical_experts=physical_experts,
+        is_dep=bool(mapping.enable_attention_dp and mapping.tp_size > 1 and local_experts < num_experts),
         expert_split="ep" if mapping.moe_tp_size == 1 else "tp",
         local_experts=local_experts,
         expert_offset=local_experts * mapping.moe_ep_rank,
