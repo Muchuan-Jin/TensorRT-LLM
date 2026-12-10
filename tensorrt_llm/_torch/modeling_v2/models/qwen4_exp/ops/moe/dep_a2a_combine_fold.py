@@ -732,7 +732,7 @@ def _a2a_fold_kernel(
     s_raw = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
     s_sl = cutlass.Array(cutlass.Int32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     s_sw = cutlass.Array(cutlass.Float32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
-    s_cn = cutlass.Array(cutlass.Int32, 8, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cn = cutlass.Array(cutlass.Int32, max(16, NR), space=cutlass.AddressSpace.smem, alignment=16)
     s_cs = cutlass.Array(cutlass.Int32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     s_cw = cutlass.Array(cutlass.Float32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     in_tok = _flag(t, local, "lt")
@@ -770,7 +770,8 @@ def _a2a_fold_kernel(
     # One warp a list: lane k keeps entry k where it is valid, at its rank among the valid lanes.
     warp_i = tidx // 32
     lane = tidx % 32
-    if warp_i == NR:
+    NWARPS: cutlass.Constexpr = (N // _VEC) // 32
+    if warp_i == NWARPS - 1:
         r = _ld_lane(s_raw, lane, TOPK)
         keep = _flag(r, cutlass.Int32(0), "ge")
         m, pos = _ballot_rank(keep)
@@ -779,17 +780,21 @@ def _a2a_fold_kernel(
         if lane == 0:
             s_m[2] = _popc(m)
     if cutlass.const_expr(FIN):
-        if warp_i < NR:
-            ok_l = _flag(lane, cutlass.Int32(TOPK), "lt")
-            idx = warp_i * TOPK + lane * ok_l
-            sl = _sel_i(ok_l, s_sl[idx], cutlass.Int32(-1))
-            wv = s_sw[idx]
-            m, pos = _ballot_rank(_flag(sl, cutlass.Int32(0), "ge"))
-            if sl >= 0:
-                s_cs[warp_i * TOPK + pos] = sl
-                s_cw[warp_i * TOPK + pos] = wv
-            if lane == 0:
-                s_cn[warp_i] = _popc(m)
+        FIN_W: cutlass.Constexpr = NWARPS - 1
+        ROUNDS: cutlass.Constexpr = (NR + FIN_W - 1) // FIN_W
+        for rr in cutlass.range_constexpr(ROUNDS):
+            ri = warp_i + rr * FIN_W
+            if warp_i < FIN_W and ri < NR:
+                ok_l = _flag(lane, cutlass.Int32(TOPK), "lt")
+                idx = ri * TOPK + lane * ok_l
+                sl = _sel_i(ok_l, s_sl[idx], cutlass.Int32(-1))
+                wv = s_sw[idx]
+                m, pos = _ballot_rank(_flag(sl, cutlass.Int32(0), "ge"))
+                if sl >= 0:
+                    s_cs[ri * TOPK + pos] = sl
+                    s_cw[ri * TOPK + pos] = wv
+                if lane == 0:
+                    s_cn[ri] = _popc(m)
     cute.arch.sync_threads()
     _dbg_point(DBG, dbg, cta, t, C, 2, False)
     mlo = s_m[0]

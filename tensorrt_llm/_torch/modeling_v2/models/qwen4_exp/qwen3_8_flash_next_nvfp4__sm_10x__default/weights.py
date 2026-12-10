@@ -454,10 +454,24 @@ def _group_interleave_perm(rows: int, group: int, device) -> torch.Tensor:
     return idx.transpose(0, 1).reshape(-1)
 
 
+def _dep_cutedsl_rubin_on() -> bool:
+    return os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_RUBIN", "0").strip().lower() in ("1", "fc12")
+
+
+def _dep_cutedsl_any_on() -> bool:
+    return os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1" or _dep_cutedsl_rubin_on()
+
+
 def _fc1_perm(rows: int, device, d) -> torch.Tensor:
     """The FC1 row gather of the trunk's routed backend. trtllm-gen: interleave then
-    32-row block shuffle, composed into one gather. CuteDSL: the 64-row group
-    interleave alone."""
+    32-row block shuffle, composed into one gather. CuteDSL: 64-row [up, gate] on SM103,
+    16-row [gate, up] on SM107 Rubin (`TRTLLM_QWEN4_EXP_DEP_CUTEDSL_RUBIN`)."""
+    if _dep_cutedsl_rubin_on():
+        half = rows // 2
+        ng = half // 16
+        gate_idx = (half + torch.arange(half, device=device)).view(ng, 16)
+        up_idx = torch.arange(half, device=device).view(ng, 16)
+        return torch.cat([gate_idx, up_idx], dim=1).reshape(-1)
     if d.trunk_moe_backend == "CUTEDSL" or os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1":
         return _group_interleave_perm(rows, _CUTEDSL_GATE_UP_GROUP, device)
     return _interleave_perm(rows, device)[_block32_perm(rows, device)]
@@ -520,7 +534,7 @@ def _expert_fc1_s(t: tuple[torch.Tensor, ...], d) -> torch.Tensor:
 def _expert_fc2_w(t: torch.Tensor, d) -> torch.Tensor:
     """`down_proj` packed nibbles -> one expert's FC2 operand (no interleave): the
     32-row block shuffle on trtllm-gen, checkpoint row order on CuteDSL."""
-    if d.trunk_moe_backend == "CUTEDSL" or os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1":
+    if d.trunk_moe_backend == "CUTEDSL" or _dep_cutedsl_any_on():
         return t.contiguous()
     return torch.index_select(t, 0, _block32_perm(t.shape[0], t.device)).contiguous()
 
@@ -530,7 +544,7 @@ def _expert_fc2_s(t: torch.Tensor, d) -> torch.Tensor:
     order, then the swizzle."""
     s = t.view(torch.uint8)
     rows, cols = s.shape
-    if d.trunk_moe_backend != "CUTEDSL" and os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") != "1":
+    if d.trunk_moe_backend != "CUTEDSL" and not _dep_cutedsl_any_on():
         s = torch.index_select(s, 0, _block32_perm(rows, s.device))
     return _swizzle(s).reshape(rows, cols)
 
