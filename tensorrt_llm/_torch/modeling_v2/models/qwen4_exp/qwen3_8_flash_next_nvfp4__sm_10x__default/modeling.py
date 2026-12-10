@@ -477,30 +477,62 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject
 )
 
 
-def qwen4_exp_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args, **kwargs):
+def qwen4_exp_hc_inject_norm(
+    hc, block_out, inject, norm_w, eps, hc_count, *args, hc_ready: bool = True, **kwargs
+):
     if (
-        all(a is None for a in args)
+        hc_ready
+        and all(a is None for a in args)
         and all(v is None for v in kwargs.values())
         and os.environ.get("TRTLLM_QWEN4_EXP_HC_INJ_SPP1", "0") == "1"
         and block_out is not None
         and inject is not None
+        and hc.is_cuda
+        and block_out.is_cuda
+        and inject.is_cuda
+        and norm_w.is_cuda
+        and hc.device == block_out.device == inject.device == norm_w.device
+        and hc_count > 0
         and hc.dim() == 2
         and block_out.dim() == 2
         and inject.dim() == 2
-        and 64 <= hc.shape[0] <= 512
-        and hc.dtype == torch.bfloat16
-        and block_out.dtype == torch.bfloat16
-        and inject.dtype == torch.bfloat16
-        and norm_w.dtype == torch.bfloat16
-        and hc.stride(1) == 1
-        and block_out.stride(1) == 1
-        and inject.stride(1) == 1
-        and hc.data_ptr() % 16 == 0
-        and block_out.data_ptr() % 16 == 0
-        and norm_w.data_ptr() % 16 == 0
+        and norm_w.dim() == 1
+        and hc.shape[1] % hc_count == 0
     ):
-        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.hc_inject_norm_spp1 import hc_inject_norm_spp1
-        return hc_inject_norm_spp1(hc, block_out, inject, norm_w, eps, hc_count)
+        _rows = hc.shape[0]
+        _n = hc.shape[1] // hc_count
+        _min_rows_raw = os.environ.get("TRTLLM_QWEN4_EXP_HC_INJ_SPP1_MIN_ROWS", "64").strip()
+        _min_rows = max(1, int(_min_rows_raw)) if _min_rows_raw else 64
+        if (
+            _min_rows <= _rows <= 511
+            and 2048 < _n <= 4096
+            and _n % 256 == 0
+            and block_out.shape == (_rows, _n)
+            and inject.shape == (_rows, hc_count)
+            and norm_w.shape == (hc.shape[1],)
+            and hc.dtype == torch.bfloat16
+            and block_out.dtype == torch.bfloat16
+            and inject.dtype == torch.bfloat16
+            and norm_w.dtype == torch.bfloat16
+            and hc.stride(1) == 1
+            and block_out.stride(1) == 1
+            and inject.stride(1) == 1
+            and norm_w.is_contiguous()
+            and hc.stride(0) % 8 == 0
+            and block_out.stride(0) % 8 == 0
+            and hc.data_ptr() % 16 == 0
+            and block_out.data_ptr() % 16 == 0
+            and norm_w.data_ptr() % 16 == 0
+        ):
+            from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.hc_inject_norm_spp1 import (
+                hc_inject_norm_spp1,
+                is_cached as _spp1_is_cached,
+            )
+
+            if not torch.cuda.is_current_stream_capturing() or _spp1_is_cached(
+                hc.device, _n, hc_count
+            ):
+                return hc_inject_norm_spp1(hc, block_out, inject, norm_w, eps, hc_count)
     return _stock_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args, **kwargs)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_rstd import (
     qwen4_exp_hc_inject_rstd,
@@ -6208,6 +6240,17 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             # Every first-half variant `_hc_mixer` launches up to `_HC_TC_FIRST_MAX_ROWS` rows,
             # compiled here so that no serving step (or graph capture) meets a compile.
             hc_tc_first_precompile(self.stream, self.hc_lowrank, self.hc_count, device)
+            if (
+                os.environ.get("TRTLLM_QWEN4_EXP_HC_INJ_SPP1", "0") == "1"
+                and self.hc_count > 0
+                and 2048 < self.hidden <= 4096
+                and self.hidden % 256 == 0
+            ):
+                from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.hc_inject_norm_spp1 import (
+                    precompile as _hc_inj_spp1_precompile,
+                )
+
+                _hc_inj_spp1_precompile(self.hidden, self.hc_count, device)
             self._report_ple_residency()
             self._side_stream = torch.cuda.Stream(device=device)
             # A tep4 rank's PLE front (`DecodeTarget._ple_fork`); its cuBLAS workspace is made
@@ -7658,7 +7701,7 @@ def _mtp_front(core, M: _MtpWeights, embed_tokens, input_ids, hidden_states) -> 
         [rows, core.stream],
     )
     x, normed = qwen4_exp_hc_inject_norm(
-        x_h, x_e, M.unit_inject[:rows], M.ahc_norm, core.eps, core.hc_count
+        x_h, x_e, M.unit_inject[:rows], M.ahc_norm, core.eps, core.hc_count, hc_ready=False
     )
     mixed, inject = _hc_mixer(core, normed, M.ahc_first, M.ahc_up, True)
     return x, mixed, inject
@@ -9906,8 +9949,8 @@ def _dp_a2a_routed(
             and x.shape[0] >= 128
         ):
             _rs_out = cublas_mm(x, _rs_w)
-            logits = _rs_out[:, : core.num_experts]
-            pre_gug[0] = _rs_out[:, core.num_experts :]
+            logits = _rs_out[:, : core.num_experts].contiguous()
+            pre_gug[0] = _rs_out[:, core.num_experts :].contiguous()
         else:
             logits = _dp_a2a_router(core, x, L).contiguous()
         rxq, rxsf, rids, rwts, rout = a2a.fused_disp_bufs[padded]
@@ -14030,6 +14073,7 @@ class DecodeTarget:
         normed=None,
         moe=None,
         release=False,
+        hc_ready=True,
     ):
         """One hyper-connection site: the previous block's injection (none at the stack's first
         site and after the PLE add), this site's grouped norm and its mixer. Returns `(hc, mixed,
@@ -14104,6 +14148,7 @@ class DecodeTarget:
                 gate_logits,
                 topk_w,
                 topk_rows,
+                hc_ready=hc_ready,
             )
         mixed, inject = _hc_mixer(core, normed, first, up, with_inject, release)
         return hc, mixed, inject
@@ -14170,7 +14215,7 @@ class DecodeTarget:
                 # the block back to the side stream before this stream is done with it.
                 x_e.record_stream(main)
         x, mixed, inject = self._hc_site(
-            x_h, x_e, M.unit_inject[:rows], M.ahc_norm, M.ahc_first, M.ahc_up, True
+            x_h, x_e, M.unit_inject[:rows], M.ahc_norm, M.ahc_first, M.ahc_up, True, hc_ready=False
         )
         attn = self._mtp_attention(
             mixed,
@@ -14199,7 +14244,9 @@ class DecodeTarget:
         if cont is not None:
             kept = _draft_rows(cont.rows, {"x": x, "inject": inject})
             x, inject = kept["x"], kept["inject"]
-        x, mixed, inject = self._hc_site(x, attn, inject, M.mhc_norm, M.mhc_first, M.mhc_up, True)
+        x, mixed, inject = self._hc_site(
+            x, attn, inject, M.mhc_norm, M.mhc_first, M.mhc_up, True, hc_ready=(cont is None)
+        )
         out = self._mtp_moe(mixed, gemm, post=(x, inject))
         if cont is None:
             return out

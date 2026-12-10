@@ -920,6 +920,9 @@ class A2aDispatchFused:
         pf_bytes=0,
     ):
         """Fused top-10 + NVFP4 quant + single-phase 16-src parallel dispatch."""
+        assert logits.is_contiguous(), (
+            f"run_fused requires contiguous [rows, E] logits (got shape={tuple(logits.shape)}, stride={logits.stride()})"
+        )
         import os as _os2k
         if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "0") == "1" and slots > 152:
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:

@@ -27,8 +27,8 @@ def _ld_bf16_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
     return Float32(
         _lv.inline_asm(
             _TT.f32(), [addr.ir_value(loc=loc, ip=ip)],
-            "{ .reg .b16 h; ld.global.nc.u16 h, [$1]; cvt.f32.bf16 $0, h; }", "=f,l",
-            has_side_effects=False, is_align_stack=False, asm_dialect=_lv.AsmDialect.AD_ATT, loc=loc, ip=ip,
+            "{ .reg .b16 h; ld.global.u16 h, [$1]; cvt.f32.bf16 $0, h; }", "=f,l",
+            has_side_effects=True, is_align_stack=False, asm_dialect=_lv.AsmDialect.AD_ATT, loc=loc, ip=ip,
         )
     )
 
@@ -105,20 +105,48 @@ def _hc_inj_spp1_e(
 _CACHE: dict = {}
 
 
+def _norm_dev_idx(device) -> int:
+    if isinstance(device, int):
+        return device
+    idx = getattr(device, "index", None)
+    return int(idx) if idx is not None else int(torch.cuda.current_device())
+
+
+def is_cached(device, n: int, hc_count: int, pdl: bool | None = None) -> bool:
+    dev_idx = _norm_dev_idx(device)
+    if pdl is None:
+        pdl = bool(get_env_enable_pdl())
+    return (dev_idx, int(n), int(hc_count), bool(pdl)) in _CACHE
+
+
+def precompile(n: int, hc_count: int, device, pdl: bool | None = None) -> None:
+    dev_idx = _norm_dev_idx(device)
+    if pdl is None:
+        pdl = bool(get_env_enable_pdl())
+    key = (dev_idx, int(n), int(hc_count), bool(pdl))
+    if key in _CACHE:
+        return
+    with torch.cuda.device(dev_idx):
+        cutlass.cuda.initialize_cuda_context(dev_idx)
+        st0 = cuda.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        fn = cute.compile(
+            _hc_inj_spp1_e, *([Int64(1 << 20)] * 6), Int32(int(hc_count) * int(n)),
+            Int32(int(n)), Int32(int(hc_count)), Float32(1e-6), Int32(16), st0,
+            int(n), int(hc_count), bool(pdl), options="--enable-tvm-ffi",
+        )
+        _CACHE[key] = fn
+
+
 def hc_inject_norm_spp1(hc: torch.Tensor, blk: torch.Tensor, inj: torch.Tensor, w: torch.Tensor, eps: float, hc_count: int):
     rows = int(hc.shape[0]); n = int(hc.shape[1]) // int(hc_count)
-    hc_out = torch.empty_like(hc); normed = torch.empty_like(hc)
-    dev_idx = hc.device.index; pdl = bool(get_env_enable_pdl())
+    hc_out = torch.empty((rows, hc.shape[1]), dtype=hc.dtype, device=hc.device)
+    normed = torch.empty((rows, hc.shape[1]), dtype=hc.dtype, device=hc.device)
+    dev_idx = _norm_dev_idx(hc.device); pdl = bool(get_env_enable_pdl())
     key = (dev_idx, n, int(hc_count), pdl)
     fn = _CACHE.get(key)
     if fn is None:
-        cutlass.cuda.initialize_cuda_context(dev_idx)
-        st0 = cuda.CUstream(torch.cuda.current_stream(hc.device).cuda_stream)
-        fn = cute.compile(
-            _hc_inj_spp1_e, *([Int64(1 << 20)] * 6), Int32(hc_count * n), Int32(n), Int32(hc_count),
-            Float32(1e-6), Int32(rows), st0, n, int(hc_count), pdl, options="--enable-tvm-ffi",
-        )
-        _CACHE[key] = fn
+        precompile(n, int(hc_count), dev_idx, pdl=pdl)
+        fn = _CACHE[key]
     st = cuda.CUstream(torch.cuda.current_stream(hc.device).cuda_stream)
     fn(hc.data_ptr(), blk.data_ptr(), inj.data_ptr(), w.data_ptr(), hc_out.data_ptr(), normed.data_ptr(),
        int(hc.stride(0)), int(blk.stride(0)), int(inj.stride(0)), float(eps), rows, st)
